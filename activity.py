@@ -103,9 +103,11 @@ def _roi(img, box):
 
 
 class Sampler:
-    def __init__(self, grab, motion, detector, faceid) -> None:
-        """grab() -> (frame1_bgr, frame2_bgr, metadata) with frame2 ~1.5 s after frame1."""
+    def __init__(self, grab, motion, detector, faceid, on_face=None) -> None:
+        """grab() -> (frame1_bgr, frame2_bgr, metadata) with frame2 ~1.5 s after frame1.
+        on_face(frame, face_row, name) is called when a known face is recognised."""
         self.grab, self.motion, self.detector, self.faceid = grab, motion, detector, faceid
+        self.on_face = on_face
         self.prev_small = None
         self.last_ts = time.time()
         self.last: dict | None = None
@@ -159,8 +161,10 @@ class Sampler:
             if len(fdets):
                 name, _ = self.faceid.match(self.faceid.embed(f1, fdets[0]))
                 face = name or "unknown"
-        except Exception:
-            pass
+                if name and self.on_face:
+                    self.on_face(f1, fdets[0], name)
+        except Exception as e:
+            print(f"ACTIVITY face error: {e!r}", flush=True)
 
         small = cv2.resize(g1, (160, 90), interpolation=cv2.INTER_AREA)
         scene_change = None

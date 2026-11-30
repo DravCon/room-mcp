@@ -20,6 +20,7 @@ from pathlib import Path
 import anyio
 from gpiozero import DigitalInputDevice
 from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from picamera2 import Picamera2
 from starlette.requests import Request
@@ -28,6 +29,7 @@ from starlette.responses import PlainTextResponse
 import activity as A
 import detect as D
 import faces as F
+import mood as M
 
 HERE = Path(__file__).resolve().parent
 
@@ -185,11 +187,11 @@ class Camera:
             finally:
                 cam.stop()
 
-    def scan(self, seconds: float, fps: float, on_frame) -> None:
-        """Stream 1280x720 BGR frames to on_frame(frame) until it returns True or time runs out."""
+    def scan(self, seconds: float, fps: float, on_frame, size: tuple[int, int] = (1280, 720)) -> None:
+        """Stream BGR frames to on_frame(frame) until it returns True or time runs out."""
         with self.lock:
             cam = self._open()
-            cam.configure(cam.create_video_configuration(main={"size": (1280, 720), "format": "RGB888"}))
+            cam.configure(cam.create_video_configuration(main={"size": size, "format": "RGB888"}))
             cam.start()
             try:
                 if "AfMode" in cam.camera_controls:
@@ -229,11 +231,14 @@ class Camera:
 motion = Motion(PIR_GPIO)
 camera = Camera()
 faceid = F.FaceID(threshold=MATCH_THRESHOLD)
+moodmodel = M.MoodModel()
+moodlog = M.MoodLog()
 
 
 # ---------------------------------------------------------------- who is there
 
-def identify(seconds: float, stop_early: bool = True, describe: bool = True):
+def identify(seconds: float, stop_early: bool = True, describe: bool = True,
+             mood_source: str = "entry"):
     """Scan the camera for faces; return (summary, best annotated frame or last frame, describe_img).
 
     describe_img is set when nobody was recognised (stranger, or a person whose face wasn't seen):
@@ -246,6 +251,7 @@ def identify(seconds: float, stop_early: bool = True, describe: bool = True):
     face_frames = 0
     state: dict = {"best": None, "best_rank": (-1, -1.0), "last": None,
                    "unknown_raw": None, "unknown_box": None, "unknown_area": 0.0}
+    moods = M.Collector()
 
     def on_frame(frame) -> bool:
         nonlocal unknown_frames, frames, face_frames
@@ -261,6 +267,11 @@ def identify(seconds: float, stop_early: bool = True, describe: bool = True):
             name, score = faceid.match(faceid.embed(frame, face))
             if name:
                 hits[name] += 1
+                if face[2] >= M.MIN_FACE_PX:
+                    try:
+                        moods.add(name, moodmodel.analyze(frame, face), frame, face)
+                    except Exception as e:
+                        print(f"MOOD analyze error: {e!r}", flush=True)
                 best_scores[name] = max(score, best_scores.get(name, -1))
                 known_here += 1
                 labelled.append((face, f"{name} {score:.2f}"))
@@ -278,6 +289,10 @@ def identify(seconds: float, stop_early: bool = True, describe: bool = True):
         return stop_early and any(c >= 2 for c in hits.values()) and unknown_frames == 0
 
     camera.scan(seconds, 4, on_frame)
+    try:
+        moods.flush(moodlog, mood_source)
+    except Exception as e:
+        print(f"MOOD log error: {e!r}", flush=True)
     people = sorted(hits, key=lambda n: -hits[n])
     if people:
         verdict = ", ".join(people) + (" + unknown person" if unknown_frames >= 2 else "")
@@ -383,8 +398,60 @@ class EntryWatcher:
         print(f"ENTRY {time_iso} described: {text}", flush=True)
 
 
+class MoodWatcher:
+    """Logs a mood observation whenever the activity sampler recognises someone, and then grabs a
+    short high-resolution burst (at most every BURST_COOLDOWN s) for a better reading."""
+
+    BURST_COOLDOWN = 120
+    BURST_SECONDS = 3
+
+    def __init__(self) -> None:
+        self.busy = threading.Lock()
+        self.last_burst = 0.0
+
+    def on_sampler_face(self, frame, face, name: str) -> None:
+        if face[2] < M.MIN_FACE_PX:
+            return
+        r = moodmodel.analyze(frame, face)
+        moodlog.observe(name, [r], frame, face, "passive")
+        if time.time() - self.last_burst >= self.BURST_COOLDOWN and self.busy.acquire(blocking=False):
+            self.last_burst = time.time()
+            threading.Thread(target=self._burst, daemon=True, name="mood-burst").start()
+
+    def _burst(self) -> None:
+        try:
+            col = collect_moods(self.BURST_SECONDS, fps=5)
+            for name, obs in col.flush(moodlog, "burst").items():
+                print(f"MOOD burst {name}: q={obs['quality']} "
+                      f"{M.mood_words(obs['valence'], obs['arousal'])}", flush=True)
+        except Exception as e:
+            print(f"MOOD burst error: {e!r}", flush=True)
+        finally:
+            self.busy.release()
+
+
+def collect_moods(seconds: float, fps: float = 5, max_frames: int = 40) -> M.Collector:
+    """High-res scan; mood results for every recognised face of usable size."""
+    col = M.Collector()
+    count = {"n": 0}
+
+    def on_frame(frame) -> bool:
+        for face in faceid.detect(frame)[:3]:
+            if face[2] < M.MIN_FACE_PX:
+                continue
+            name, _ = faceid.match(faceid.embed(frame, face))
+            if name:
+                col.add(name, moodmodel.analyze(frame, face), frame, face)
+                count["n"] += 1
+        return count["n"] >= max_frames
+
+    camera.scan(seconds, fps, on_frame, size=(2304, 1296))
+    return col
+
+
 entries = EntryWatcher()
-sampler = A.Sampler(camera.grab_pair, motion, D.Detector(), faceid)
+moodwatch = MoodWatcher()
+sampler = A.Sampler(camera.grab_pair, motion, D.Detector(), faceid, on_face=moodwatch.on_sampler_face)
 
 # ---------------------------------------------------------------- MCP server
 
@@ -402,7 +469,11 @@ mcp = MCPServer(
         "sequence of activities (at_desk, watching_tv, in_room, sleeping, away) and "
         "activity_summary gives hours per activity per day; current_activity says what is "
         "happening now. These are heuristic estimates, not exact measurements. The camera is at "
-        "the desk facing the TV and the door; the bed is not in view."
+        "the desk facing the TV and the door; the bed is not in view. "
+        "Mood: whenever the camera recognises an enrolled face it logs a facial-expression mood "
+        "estimate (with a quality score) and keeps the best face photo per hour for 14 days. "
+        "Use mood_day for 'how was my mood today', mood_at for a time ('how was I at noon'), "
+        "mood_trend for recent days and mood_check for right now."
     ),
 )
 
@@ -411,7 +482,7 @@ mcp = MCPServer(
           "resolution: 'low' (1280x720), 'medium' (2304x1296, default) or 'high' (4608x2592).")
 async def capture_photo(resolution: str = "medium", autofocus: bool = True) -> Image:
     if resolution not in RESOLUTIONS:
-        raise ValueError(f"resolution must be one of {list(RESOLUTIONS)}")
+        raise ToolError(f"resolution must be one of {list(RESOLUTIONS)}")
     data = await anyio.to_thread.run_sync(camera.capture_jpeg, resolution, autofocus)
     return Image(data=data, format="jpeg")
 
@@ -470,7 +541,7 @@ async def room_entries(limit: int = 20, include_latest_photo: bool = False) -> l
 def entry_snapshot(snapshot: str) -> Image:
     path = (F.SNAP_DIR / Path(snapshot).name)
     if not path.exists():
-        raise ValueError("no such snapshot (only the latest 40 are kept)")
+        raise ToolError("no such snapshot (only the latest 40 are kept)")
     return Image(data=path.read_bytes(), format="jpeg")
 
 
@@ -478,7 +549,8 @@ def entry_snapshot(snapshot: str) -> Image:
           "with an annotated photo. describe=true adds a short description of unrecognised people "
           "from the local vision model, but that takes 3-5 minutes on the Pi.")
 async def identify_now(seconds: int = 6, describe: bool = False) -> list:
-    summary, frame, _ = await anyio.to_thread.run_sync(identify, max(1, min(seconds, 30)), True, describe)
+    summary, frame, _ = await anyio.to_thread.run_sync(
+        identify, max(1, min(seconds, 30)), True, describe, "identify")
     out: list = [summary]
     if frame is not None:
         out.append(Image(data=F.to_jpeg(frame), format="jpeg"))
@@ -506,7 +578,7 @@ async def enroll_face(name: str, seconds: int = 15) -> list:
 
     await anyio.to_thread.run_sync(camera.scan, max(3, min(seconds, 60)), 3, on_frame)
     if len(embs) < 3:
-        raise ValueError(f"only {len(embs)} usable frames (need 3); frames with several faces: "
+        raise ToolError(f"only {len(embs)} usable frames (need 3); frames with several faces: "
                          f"{state['multi']}. Face the camera, alone, in good light, and retry.")
     total = faceid.add_embeddings(name, embs)
     out: list = [{"enrolled": name, "new_samples": len(embs), "total_samples": total}]
@@ -523,6 +595,122 @@ def list_people() -> dict:
 @mcp.tool(description="Delete a person's stored face data.")
 def forget_person(name: str) -> dict:
     return {"name": name, "deleted": faceid.forget(name)}
+
+
+# ---------------------------------------------------------------- mood
+
+def _who(name: str | None, day) -> str:
+    if name:
+        return F.safe_name(name)
+    who = M.default_name(day)
+    if who is None:
+        raise ToolError("no mood readings yet - they are logged automatically whenever the camera "
+                        "recognises an enrolled face; or run mood_check while facing the camera")
+    return who
+
+
+def _parse_day(day: str | None):
+    if not day or day.lower() == "today":
+        return datetime.now().date()
+    if day.lower() == "yesterday":
+        return datetime.now().date() - timedelta(days=1)
+    try:
+        return datetime.fromisoformat(day).date()
+    except ValueError:
+        raise ToolError("date must be YYYY-MM-DD, 'today' or 'yesterday'")
+
+
+def _parse_time(t: str, day) -> datetime:
+    t = t.strip().lower().replace(".", "")
+    if t in ("noon", "midday"):
+        t = "12:00"
+    if t == "midnight":
+        t = "00:00"
+    try:
+        dt = datetime.fromisoformat(t)
+        return dt if dt.tzinfo else dt.astimezone()
+    except ValueError:
+        pass
+    for fmt in ("%H:%M", "%H", "%I%p", "%I:%M%p", "%I %p", "%I:%M %p"):
+        try:
+            tt = datetime.strptime(t, fmt).time()
+            return datetime.combine(day, tt).astimezone()
+        except ValueError:
+            continue
+    raise ToolError("time must look like '12:00', '15:30', '3pm' or an ISO datetime")
+
+
+def _photo(path) -> Image | None:
+    return Image(data=path.read_bytes(), format="jpeg") if path else None
+
+
+MOOD_NOTE = ("Estimates from facial expression only: rough hints, strongest when compared with the "
+             "person's own usual, not a diagnosis.")
+
+
+@mcp.tool(description="Check mood right now: watches the person in front of the camera for `seconds` "
+          "(default 8, max 30) - they should face it from about 0.5-1.5 m. Logs the reading like "
+          "the automatic ones and returns it with today's overall mood so far and a photo.")
+async def mood_check(seconds: int = 8, include_photo: bool = True) -> list:
+    col = await anyio.to_thread.run_sync(collect_moods, max(3, min(seconds, 30)))
+    if not col.results:
+        raise ToolError("no recognised face of usable size seen - face the camera from 0.5-1.5 m "
+                        "in good light (and make sure the person is enrolled with enroll_face)")
+    who = max(col.results, key=lambda n: len(col.results[n]))
+    obs = col.flush(moodlog, "check").get(who)
+    if obs is None:
+        raise ToolError("face too small - come closer to the camera")
+    today = datetime.now().date()
+    now_c = M.combine([obs])
+    out: list = [{
+        "name": who,
+        "now": M._clean(now_c),
+        "compared_to_usual": M.compare_to_usual(who, today, now_c) if now_c else None,
+        "today_so_far": M._clean(M.combine(M.read_obs(today, who))),
+        "note": MOOD_NOTE,
+    }]
+    if include_photo:
+        _, frame, face = col.best[who]
+        out.append(Image(data=F.to_jpeg(M.face_crop(frame, face, 800)), format="jpeg"))
+    return out
+
+
+@mcp.tool(description="How someone seemed on a day (default today; also 'yesterday' or YYYY-MM-DD): "
+          "overall mood, an hour-by-hour timeline, and comparison with their usual (after 5 days of "
+          "readings). Readings are logged automatically whenever the camera recognises an enrolled "
+          "face and weighted by quality (close, frontal views count most). name defaults to the "
+          "person most seen. include_photo adds the day's best face photo (photos kept 14 days).")
+def mood_day(date: str | None = None, name: str | None = None, include_photo: bool = True) -> list:
+    day = _parse_day(date)
+    who = _who(name, day)
+    out: list = [{**M.day_summary(day, who), "note": MOOD_NOTE}]
+    if include_photo and (img := _photo(M.best_photo(day, who))):
+        out.append(img)
+    return out
+
+
+@mcp.tool(description="How someone seemed around a particular time, e.g. time='12:00', '3pm', "
+          "'noon' (on `date`, default today) or an ISO datetime. Combines readings within "
+          "+/- window_minutes (default 45), weighted by quality and closeness in time, and adds the "
+          "face photo from the nearest hour.")
+def mood_at(time: str, date: str | None = None, name: str | None = None,
+            window_minutes: int = 45, include_photo: bool = True) -> list:
+    day = _parse_day(date)
+    when = _parse_time(time, day)
+    who = _who(name, when.date())
+    res = M.at_time(when, who, max(5, min(window_minutes, 240)))
+    out: list = [{**res, "note": MOOD_NOTE}]
+    if include_photo and res["observations_in_window"]:
+        if img := _photo(M.best_photo(when.date(), who, near_hour=when.hour)):
+            out.append(img)
+    return out
+
+
+@mcp.tool(description="Daily mood over the last `days` days (default 14, max 120), newest first: "
+          "mood word, valence (negative..positive), arousal (low-energy..animated), main expression.")
+def mood_trend(days: int = 14, name: str | None = None) -> dict:
+    who = _who(name, datetime.now().date())
+    return {"name": who, "days": M.trend(who, max(1, min(days, 120))), "note": MOOD_NOTE}
 
 
 @mcp.tool(description="Raspberry Pi health: CPU temperature (the processor, not the room) and uptime.")

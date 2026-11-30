@@ -6,6 +6,7 @@
 faces/
 snapshots/
 samples/
+mood/
 entries.jsonl
 *.log
 # large downloadable models (scripts/fetch_models.sh)
