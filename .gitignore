@@ -1,0 +1,19 @@
+# secrets
+.env
+*.pem
+*credentials*.json
+# personal data: face embeddings, photos, logs of who was in the room
+faces/
+snapshots/
+samples/
+entries.jsonl
+*.log
+# large downloadable models (scripts/fetch_models.sh)
+models/
+# local only
+.venv/
+__pycache__/
+backups/
+*.bak-*
+.lgd-nfy*
+activity_config.json

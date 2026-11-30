@@ -1,0 +1,627 @@
+"""Room MCP server: exposes the Pi camera and PIR motion sensor over MCP (streamable HTTP).
+
+Served at /<ROOM_MCP_SECRET>/mcp on 127.0.0.1; a Cloudflare tunnel publishes it.
+
+Entry log: when the PIR fires after the room has been quiet for ENTRY_QUIET_SECONDS, the
+camera scans for faces for up to ENTRY_SCAN_SECONDS and logs who entered (entries.jsonl),
+with one snapshot per entry (snapshots/, capped at 40).
+"""
+
+from __future__ import annotations
+
+import io
+import os
+import threading
+import time
+from collections import Counter, deque
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import anyio
+from gpiozero import DigitalInputDevice
+from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
+from picamera2 import Picamera2
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
+
+import activity as A
+import detect as D
+import faces as F
+
+HERE = Path(__file__).resolve().parent
+
+
+def load_env(path: Path) -> None:
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip())
+
+
+load_env(HERE / ".env")
+SECRET = os.environ["ROOM_MCP_SECRET"]
+PORT = int(os.environ.get("ROOM_MCP_PORT", "8765"))
+PUBLIC_HOST = os.environ.get("ROOM_MCP_HOSTNAME", "room.evision9.com")
+PIR_GPIO = int(os.environ.get("ROOM_MCP_PIR_GPIO", "17"))
+# Motion after this many seconds of no motion counts as someone entering.
+ENTRY_QUIET_SECONDS = int(os.environ.get("ROOM_MCP_ENTRY_QUIET_SECONDS", "600"))
+ENTRY_SCAN_SECONDS = int(os.environ.get("ROOM_MCP_ENTRY_SCAN_SECONDS", "20"))
+MATCH_THRESHOLD = float(os.environ.get("ROOM_MCP_MATCH_THRESHOLD", "0.40"))
+# Local vision model (Ollama) used to describe people who are not recognised.
+OLLAMA_URL = os.environ.get("ROOM_MCP_OLLAMA_URL", "http://127.0.0.1:11434")
+DESCRIBE_MODEL = os.environ.get("ROOM_MCP_DESCRIBE_MODEL", "qwen2.5vl:3b")
+# On the Pi CPU qwen2.5vl takes ~3-5 min per image, so entries get the description later.
+DESCRIBE_TIMEOUT = int(os.environ.get("ROOM_MCP_DESCRIBE_TIMEOUT", "600"))
+DESCRIBE_MAX_SIDE = int(os.environ.get("ROOM_MCP_DESCRIBE_MAX_SIDE", "512"))
+
+
+def now_iso(ts: float | None = None) -> str:
+    return datetime.fromtimestamp(ts if ts is not None else time.time()).astimezone().isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------- motion (PIR)
+
+class Motion:
+    def __init__(self, gpio: int) -> None:
+        self.events: deque[dict] = deque(maxlen=500)
+        self.cond = threading.Condition()
+        self.last_start: float | None = None
+        self.last_end: float | None = None
+        self.listeners: list = []  # called with (start_ts, quiet_seconds_before or None)
+        self.sensor = DigitalInputDevice(gpio, pull_up=False)
+        self.sensor.when_activated = self._on_start
+        self.sensor.when_deactivated = self._on_end
+        if self.sensor.is_active:
+            self._on_start()
+
+    def _on_start(self) -> None:
+        with self.cond:
+            t = time.time()
+            quiet = (t - self.last_end) if self.last_end else None
+            self.last_start = t
+            self.events.append({"event": "motion_started", "time": now_iso(t)})
+            self.cond.notify_all()
+        for fn in self.listeners:
+            fn(t, quiet)
+
+    def _on_end(self) -> None:
+        with self.cond:
+            self.last_end = time.time()
+            ev = {"event": "motion_ended", "time": now_iso(self.last_end)}
+            if self.last_start:
+                ev["duration_seconds"] = round(self.last_end - self.last_start, 1)
+            self.events.append(ev)
+
+    def status(self) -> dict:
+        t = time.time()
+        return {
+            "motion_detected_now": bool(self.sensor.is_active),
+            "last_motion_started": now_iso(self.last_start) if self.last_start else None,
+            "last_motion_ended": now_iso(self.last_end) if self.last_end else None,
+            "seconds_since_last_motion": round(t - self.last_start) if self.last_start else None,
+            "events_recorded_since_server_start": len(self.events),
+            "checked_at": now_iso(t),
+        }
+
+    def periods(self, merge_gap: float) -> list[dict]:
+        """Merge raw start/end pulses into activity periods separated by > merge_gap seconds."""
+        out: list[dict] = []
+        start = end = None
+        pulses = 0
+        for ev in list(self.events):
+            ts = datetime.fromisoformat(ev["time"]).timestamp()
+            if ev["event"] == "motion_started":
+                if start is not None and end is not None and ts - end > merge_gap:
+                    out.append((start, end, pulses))
+                    start, pulses = None, 0
+                if start is None:
+                    start = ts
+                pulses += 1
+                end = ts
+            else:
+                end = ts
+        if start is not None:
+            out.append((start, end, pulses))
+        return [{"from": now_iso(s), "to": now_iso(e), "duration_seconds": round(e - s),
+                 "pir_triggers": n} for s, e, n in reversed(out)]
+
+    def wait(self, timeout: float) -> bool:
+        with self.cond:
+            if self.sensor.is_active:
+                return True
+            start = self.last_start
+            return self.cond.wait_for(lambda: self.last_start != start, timeout=timeout)
+
+
+# ---------------------------------------------------------------- camera
+
+RESOLUTIONS = {"low": (1280, 720), "medium": (2304, 1296), "high": (4608, 2592)}
+
+
+class Camera:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.cam: Picamera2 | None = None
+
+    def _open(self) -> Picamera2:
+        if self.cam is None:
+            self.cam = Picamera2()
+        return self.cam
+
+    def info(self) -> dict:
+        with self.lock:
+            cams = Picamera2.global_camera_info()
+            cam = self._open()
+            props = cam.camera_properties
+            return {
+                "cameras": cams,
+                "model": props.get("Model"),
+                "pixel_array_size": props.get("PixelArraySize"),
+                "sensor_modes": [
+                    {"size": m["size"], "fps": round(m["fps"], 1), "bit_depth": m["bit_depth"]}
+                    for m in cam.sensor_modes
+                ],
+                "resolutions_available": {k: f"{w}x{h}" for k, (w, h) in RESOLUTIONS.items()},
+            }
+
+    def capture_jpeg(self, resolution: str, autofocus: bool) -> bytes:
+        size = RESOLUTIONS[resolution]
+        with self.lock:
+            cam = self._open()
+            cam.configure(cam.create_still_configuration(main={"size": size}))
+            cam.options["quality"] = 85
+            cam.start()
+            try:
+                time.sleep(1.0)  # let auto-exposure / white balance settle
+                if autofocus and "AfMode" in cam.camera_controls:
+                    cam.autofocus_cycle()
+                buf = io.BytesIO()
+                cam.capture_file(buf, format="jpeg")
+                return buf.getvalue()
+            finally:
+                cam.stop()
+
+    def scan(self, seconds: float, fps: float, on_frame) -> None:
+        """Stream 1280x720 BGR frames to on_frame(frame) until it returns True or time runs out."""
+        with self.lock:
+            cam = self._open()
+            cam.configure(cam.create_video_configuration(main={"size": (1280, 720), "format": "RGB888"}))
+            cam.start()
+            try:
+                if "AfMode" in cam.camera_controls:
+                    cam.set_controls({"AfMode": 2})  # continuous autofocus
+                time.sleep(0.4)
+                end = time.time() + seconds
+                while time.time() < end:
+                    t0 = time.time()
+                    if on_frame(cam.capture_array("main")):
+                        break
+                    time.sleep(max(0.0, 1 / fps - (time.time() - t0)))
+            finally:
+                cam.stop()
+
+
+    def grab_pair(self, gap: float = 1.5):
+        """Two 1280x720 BGR frames `gap` seconds apart plus the first frame's metadata (Lux etc.)."""
+        with self.lock:
+            cam = self._open()
+            cam.configure(cam.create_video_configuration(main={"size": (1280, 720), "format": "RGB888"}))
+            cam.start()
+            try:
+                time.sleep(1.2)  # let auto-exposure settle
+                req = cam.capture_request()
+                try:
+                    f1 = req.make_array("main")
+                    meta = req.get_metadata()
+                finally:
+                    req.release()
+                time.sleep(gap)
+                f2 = cam.capture_array("main")
+                return f1, f2, meta
+            finally:
+                cam.stop()
+
+
+motion = Motion(PIR_GPIO)
+camera = Camera()
+faceid = F.FaceID(threshold=MATCH_THRESHOLD)
+
+
+# ---------------------------------------------------------------- who is there
+
+def identify(seconds: float, stop_early: bool = True, describe: bool = True):
+    """Scan the camera for faces; return (summary, best annotated frame or last frame, describe_img).
+
+    describe_img is set when nobody was recognised (stranger, or a person whose face wasn't seen):
+    a crop of the clearest stranger, or the last frame. If describe is set, the local vision model
+    is run on it right away (slow: minutes) and the result put in summary["description"]."""
+    hits: Counter[str] = Counter()
+    best_scores: dict[str, float] = {}
+    unknown_frames = 0
+    frames = 0
+    face_frames = 0
+    state: dict = {"best": None, "best_rank": (-1, -1.0), "last": None,
+                   "unknown_raw": None, "unknown_box": None, "unknown_area": 0.0}
+
+    def on_frame(frame) -> bool:
+        nonlocal unknown_frames, frames, face_frames
+        frames += 1
+        state["last"] = frame
+        dets = faceid.detect(frame)
+        if len(dets) == 0:
+            return False
+        face_frames += 1
+        labelled = []
+        known_here = 0
+        for face in dets[:5]:
+            name, score = faceid.match(faceid.embed(frame, face))
+            if name:
+                hits[name] += 1
+                best_scores[name] = max(score, best_scores.get(name, -1))
+                known_here += 1
+                labelled.append((face, f"{name} {score:.2f}"))
+            else:
+                unknown_frames += 1
+                labelled.append((face, f"unknown {score:.2f}"))
+                area = float(face[2] * face[3])
+                if area > state["unknown_area"]:  # keep the clearest stranger for describing
+                    state.update(unknown_raw=frame, unknown_box=face[:4].copy(), unknown_area=area)
+        rank = (known_here, float(dets[0][2] * dets[0][3]))
+        if rank > state["best_rank"]:
+            state["best_rank"] = rank
+            state["best"] = F.annotate(frame, labelled)
+        # Done once someone is recognised in 2 frames and no strangers are in view.
+        return stop_early and any(c >= 2 for c in hits.values()) and unknown_frames == 0
+
+    camera.scan(seconds, 4, on_frame)
+    people = sorted(hits, key=lambda n: -hits[n])
+    if people:
+        verdict = ", ".join(people) + (" + unknown person" if unknown_frames >= 2 else "")
+    elif unknown_frames:
+        verdict = "unknown person"
+    else:
+        verdict = "nobody seen by camera"
+    summary = {
+        "who": verdict,
+        "recognised": {n: {"frames": hits[n], "best_score": best_scores[n]} for n in people},
+        "unknown_face_detections": unknown_frames,
+        "frames_scanned": frames,
+        "frames_with_faces": face_frames,
+    }
+    img = None
+    if (unknown_frames or not people) and state["last"] is not None:
+        if state["unknown_raw"] is not None:
+            img = person_crop(state["unknown_raw"], state["unknown_box"])
+        else:
+            img = state["last"]
+        if describe:
+            summary["description"] = describe_person(img)
+    return summary, state["best"] if state["best"] is not None else state["last"], img
+
+
+def person_crop(frame, box):
+    """Crop around a face, extended to include hair, shoulders and upper clothing."""
+    h, w = frame.shape[:2]
+    x, y, fw, fh = (int(v) for v in box)
+    x0, x1 = max(0, x - fw * 2), min(w, x + fw * 3)
+    y0, y1 = max(0, y - fh), min(h, y + fh * 5)
+    return frame[y0:y1, x0:x1]
+
+
+DESCRIBE_PROMPT = (
+    "Describe the main person in this photo in one short phrase: approximate age group, "
+    "gender, hair, and clothing. Example: 'young girl with short black hair in a red t-shirt'. "
+    "If there is no person in the photo, answer exactly: no person visible."
+)
+
+
+def describe_person(bgr) -> str:
+    """One-line description from the local Ollama vision model; never raises."""
+    import base64, json, urllib.request
+    try:
+        h, w = bgr.shape[:2]
+        if max(h, w) > DESCRIBE_MAX_SIDE:  # smaller image = faster on the Pi CPU
+            k = DESCRIBE_MAX_SIDE / max(h, w)
+            bgr = F.cv2.resize(bgr, (max(1, int(w * k)), max(1, int(h * k))), interpolation=F.cv2.INTER_AREA)
+        body = json.dumps({
+            "model": DESCRIBE_MODEL, "prompt": DESCRIBE_PROMPT, "stream": False,
+            "images": [base64.b64encode(F.to_jpeg(bgr, 90)).decode()],
+            "options": {"temperature": 0.1, "num_predict": 60},
+        }).encode()
+        req = urllib.request.Request(f"{OLLAMA_URL}/api/generate", data=body,
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=DESCRIBE_TIMEOUT) as r:
+            text = json.load(r).get("response", "").strip()
+        return " ".join(text.split())[:200] or "(no description)"
+    except Exception as e:
+        return f"(description unavailable: {type(e).__name__})"
+
+
+class EntryWatcher:
+    def __init__(self) -> None:
+        self.busy = threading.Lock()
+        self.describing = threading.Lock()  # one slow description at a time
+        motion.listeners.append(self._on_motion)
+
+    def _on_motion(self, ts: float, quiet: float | None) -> None:
+        if quiet is not None and quiet < ENTRY_QUIET_SECONDS:
+            return  # someone is already in the room; just continued motion
+        if not self.busy.acquire(blocking=False):
+            return
+        threading.Thread(target=self._run, args=(ts, quiet), daemon=True).start()
+
+    def _run(self, ts: float, quiet: float | None) -> None:
+        try:
+            summary, frame, img = identify(ENTRY_SCAN_SECONDS, describe=False)
+            if img is not None:
+                summary["description"] = "(pending: describing, takes a few minutes)"
+            entry = {"time": now_iso(ts), **summary,
+                     "room_quiet_before_minutes": round(quiet / 60, 1) if quiet is not None else None}
+            if frame is not None:
+                entry["snapshot"] = F.save_snapshot(
+                    F.to_jpeg(frame), datetime.fromtimestamp(ts).strftime("%Y%m%d-%H%M%S"))
+            F.append_entry(entry)
+            print(f"ENTRY {entry['time']}: {entry['who']}", flush=True)
+            if img is not None:
+                threading.Thread(target=self._describe, args=(entry["time"], img), daemon=True).start()
+        except Exception as e:  # never kill the watcher
+            F.append_entry({"time": now_iso(ts), "who": "error", "error": repr(e)})
+            print(f"ENTRY error: {e!r}", flush=True)
+        finally:
+            self.busy.release()
+
+
+    def _describe(self, time_iso: str, img) -> None:
+        with self.describing:
+            t = time.time()
+            text = describe_person(img)
+        F.update_entry(time_iso, {"description": text, "description_seconds": round(time.time() - t)})
+        print(f"ENTRY {time_iso} described: {text}", flush=True)
+
+
+entries = EntryWatcher()
+sampler = A.Sampler(camera.grab_pair, motion, D.Detector(), faceid)
+
+# ---------------------------------------------------------------- MCP server
+
+mcp = MCPServer(
+    name="My Room",
+    instructions=(
+        "Sensors in the user's room on a Raspberry Pi 5: a Camera Module 3 (IMX708, autofocus) "
+        "and a PIR motion sensor. room_entries is the log of who entered the room and when "
+        "(face recognition runs automatically when motion starts after the room was quiet). "
+        "Use capture_photo to see the room, identify_now to check who is visible, motion_status / "
+        "motion_events for presence, and wait_for_motion to block until someone moves. "
+        "enroll_face / list_people / forget_person manage the people it recognises. "
+        "Activity tracking: every 30 s the camera records light level, whether the TV is on, and "
+        "whether someone is at the desk (numbers only, no images). activity_timeline gives the "
+        "sequence of activities (at_desk, watching_tv, in_room, sleeping, away) and "
+        "activity_summary gives hours per activity per day; current_activity says what is "
+        "happening now. These are heuristic estimates, not exact measurements. The camera is at "
+        "the desk facing the TV and the door; the bed is not in view."
+    ),
+)
+
+
+@mcp.tool(description="Take a photo with the room camera and return it as a JPEG. "
+          "resolution: 'low' (1280x720), 'medium' (2304x1296, default) or 'high' (4608x2592).")
+async def capture_photo(resolution: str = "medium", autofocus: bool = True) -> Image:
+    if resolution not in RESOLUTIONS:
+        raise ValueError(f"resolution must be one of {list(RESOLUTIONS)}")
+    data = await anyio.to_thread.run_sync(camera.capture_jpeg, resolution, autofocus)
+    return Image(data=data, format="jpeg")
+
+
+@mcp.tool(description="Describe the room camera: model, sensor modes and available resolutions.")
+async def camera_info() -> dict:
+    return await anyio.to_thread.run_sync(camera.info)
+
+
+@mcp.tool(description="Current PIR motion sensor state and when motion was last seen.")
+def motion_status() -> dict:
+    return motion.status()
+
+
+@mcp.tool(description="Recent motion since the server started, newest first. With merge_gap_seconds=0 "
+          "(default) returns raw PIR start/end events; with e.g. 120 it merges pulses into activity "
+          "periods, which is easier to read (the PIR re-fires every ~14 s while someone moves).")
+def motion_events(limit: int = 20, merge_gap_seconds: int = 0) -> list[dict]:
+    limit = max(1, min(limit, 500))
+    if merge_gap_seconds > 0:
+        return motion.periods(merge_gap_seconds)[:limit]
+    return list(reversed(motion.events))[:limit]
+
+
+@mcp.tool(description="Wait up to timeout_seconds (max 120) for motion. Returns whether motion occurred; "
+          "if take_photo is true and motion occurred, also returns a photo taken right after.")
+async def wait_for_motion(timeout_seconds: int = 30, take_photo: bool = False) -> list:
+    timeout = max(1, min(timeout_seconds, 120))
+    detected = await anyio.to_thread.run_sync(motion.wait, timeout)
+    result: list = [{"motion_detected": detected, **motion.status()}]
+    if detected and take_photo:
+        data = await anyio.to_thread.run_sync(camera.capture_jpeg, "medium", False)
+        result.append(Image(data=data, format="jpeg"))
+    return result
+
+
+@mcp.tool(description="Log of who entered the room and when, newest first. Each entry has 'who' "
+          "(recognised names, 'unknown person', or 'nobody seen by camera'), for unrecognised people a "
+          "'description' (e.g. 'young girl with short hair'), and a snapshot filename "
+          "(only the latest 40 snapshots are kept). Set include_latest_photo to see the newest one.")
+async def room_entries(limit: int = 20, include_latest_photo: bool = False) -> list:
+    rows = F.read_entries(max(1, min(limit, 500)))
+    result: list = [{"entries": rows, "settings": {
+        "entry_after_quiet_minutes": ENTRY_QUIET_SECONDS / 60, "scan_seconds": ENTRY_SCAN_SECONDS,
+        "people_enrolled": faceid.list_people()}}]
+    if include_latest_photo:
+        for row in rows:
+            snap = row.get("snapshot")
+            if snap and (F.SNAP_DIR / snap).exists():
+                result.append(Image(data=(F.SNAP_DIR / snap).read_bytes(), format="jpeg"))
+                break
+    return result
+
+
+@mcp.tool(description="Return a stored entry snapshot by filename (from room_entries).")
+def entry_snapshot(snapshot: str) -> Image:
+    path = (F.SNAP_DIR / Path(snapshot).name)
+    if not path.exists():
+        raise ValueError("no such snapshot (only the latest 40 are kept)")
+    return Image(data=path.read_bytes(), format="jpeg")
+
+
+@mcp.tool(description="Look through the camera for up to `seconds` (max 30) and say who is visible, "
+          "with an annotated photo. describe=true adds a short description of unrecognised people "
+          "from the local vision model, but that takes 3-5 minutes on the Pi.")
+async def identify_now(seconds: int = 6, describe: bool = False) -> list:
+    summary, frame, _ = await anyio.to_thread.run_sync(identify, max(1, min(seconds, 30)), True, describe)
+    out: list = [summary]
+    if frame is not None:
+        out.append(Image(data=F.to_jpeg(frame), format="jpeg"))
+    return out
+
+
+@mcp.tool(description="Teach the camera a person's face. The person should face the camera from about "
+          "0.5-2 m, alone in view, and slowly turn their head a little during the capture. Run it a "
+          "few times (different lighting / distance) to improve recognition. Only face embeddings "
+          "are stored, not photos.")
+async def enroll_face(name: str, seconds: int = 15) -> list:
+    name = F.safe_name(name)
+    embs: list = []
+    state: dict = {"frame": None, "multi": 0}
+
+    def on_frame(frame) -> bool:
+        dets = faceid.detect(frame)
+        if len(dets) > 1:
+            state["multi"] += 1
+            return False
+        if len(dets) == 1:
+            embs.append(faceid.embed(frame, dets[0]))
+            state["frame"] = F.annotate(frame, [(dets[0], name)])
+        return len(embs) >= 20
+
+    await anyio.to_thread.run_sync(camera.scan, max(3, min(seconds, 60)), 3, on_frame)
+    if len(embs) < 3:
+        raise ValueError(f"only {len(embs)} usable frames (need 3); frames with several faces: "
+                         f"{state['multi']}. Face the camera, alone, in good light, and retry.")
+    total = faceid.add_embeddings(name, embs)
+    out: list = [{"enrolled": name, "new_samples": len(embs), "total_samples": total}]
+    if state["frame"] is not None:
+        out.append(Image(data=F.to_jpeg(state["frame"]), format="jpeg"))
+    return out
+
+
+@mcp.tool(description="People the camera can recognise, with number of stored face samples each.")
+def list_people() -> dict:
+    return faceid.list_people()
+
+
+@mcp.tool(description="Delete a person's stored face data.")
+def forget_person(name: str) -> dict:
+    return {"name": name, "deleted": faceid.forget(name)}
+
+
+@mcp.tool(description="Raspberry Pi health: CPU temperature (the processor, not the room) and uptime.")
+def pi_status() -> dict:
+    cpu_c = int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000
+    uptime = float(Path("/proc/uptime").read_text().split()[0])
+    return {"cpu_temperature_c": round(cpu_c, 1), "uptime_hours": round(uptime / 3600, 2), "time": now_iso()}
+
+
+# ---------------------------------------------------------------- activity tools
+
+def _range(date_str: str | None, hours: float | None) -> tuple[datetime, datetime]:
+    now = datetime.now().astimezone()
+    if date_str:
+        d = datetime.fromisoformat(date_str).date() if date_str not in ("today", "yesterday") else (
+            now.date() if date_str == "today" else now.date() - timedelta(days=1))
+        start = datetime.combine(d, datetime.min.time()).astimezone()
+        return start, min(now, start + timedelta(days=1))
+    return now - timedelta(hours=hours or 24), now
+
+
+@mcp.tool(description="Timeline of what happened in the room: a list of segments "
+          "{activity, from, to, minutes, tv_on_pct, lights_off_pct, recognised}. activity is one of "
+          "at_desk, watching_tv, in_room (present, not at desk/TV, e.g. bed or moving around), "
+          "sleeping, away, or no_data (tracker was off). Give date='YYYY-MM-DD'/'today'/'yesterday' "
+          "for one calendar day, otherwise the last `hours` hours (default 24, max 336). "
+          "Heuristic estimates from the camera and PIR.")
+def activity_timeline(date: str | None = None, hours: float = 24) -> dict:
+    start, end = _range(date, max(0.1, min(hours, 336)))
+    segs = A.segments(A.read_samples(start, end))
+    return {"from": A._iso(start.timestamp()), "to": A._iso(end.timestamp()),
+            "segments": segs, "activity_meanings": A.ACTIVITY_INFO}
+
+
+@mcp.tool(description="Hours spent per activity (at_desk, watching_tv, in_room, sleeping, away) for "
+          "each day over the last `days` days (default 7, max 90), plus totals and the room-entry "
+          "log for the period. Heuristic estimates.")
+def activity_summary(days: int = 7) -> dict:
+    days = max(1, min(days, 90))
+    now = datetime.now().astimezone()
+    start = datetime.combine(now.date() - timedelta(days=days - 1), datetime.min.time()).astimezone()
+    samples = A.read_samples(start, now)
+    out = A.summarize(A.segments(samples))
+    out["period"] = {"from": A._iso(start.timestamp()), "to": A._iso(now.timestamp())}
+    out["samples"] = len(samples)
+    out["first_sample"] = samples[0]["t"] if samples else None
+    out["entries"] = [{"time": e.get("time"), "who": e.get("who")} for e in F.read_entries(500)
+                      if e.get("time") and e["time"] >= out["period"]["from"]]
+    out["activity_meanings"] = A.ACTIVITY_INFO
+    return out
+
+
+@mcp.tool(description="What is happening in the room right now (current activity and since when), "
+          "with the latest sensor reading (light level, TV on, people seen, at desk, motion).")
+def current_activity() -> dict:
+    now = datetime.now().astimezone()
+    segs = A.segments(A.read_samples(now - timedelta(hours=12), now))
+    last = dict(sampler.last) if sampler.last else None
+    return {"now": A._iso(now.timestamp()),
+            "current": segs[-1] if segs else None,
+            "previous": segs[-2] if len(segs) > 1 else None,
+            "latest_reading": last, "sampler_errors": sampler.errors}
+
+
+@mcp.tool(description="Raw activity sensor readings for the last `minutes` minutes (default 15, "
+          "max 240), newest first, with the per-reading activity label. For checking or tuning "
+          "the activity rules.")
+def activity_samples(minutes: int = 15) -> list[dict]:
+    now = datetime.now().astimezone()
+    cfg = A.load_config()
+    # include extra history so labels that depend on the recent past are right
+    ss = A.read_samples(now - timedelta(minutes=max(1, min(minutes, 240)) + 60), now)
+    labels = A.label_samples(ss, cfg)
+    cut = (now - timedelta(minutes=minutes)).timestamp()
+    rows = [{**{k: v for k, v in s.items() if k != "_ts"}, "label": lab}
+            for s, lab in zip(ss, labels) if s["_ts"] >= cut]
+    return list(reversed(rows))
+
+
+@mcp.tool(description="Show the activity-tracking thresholds, or change some by passing "
+          "updates as a JSON object, e.g. {\"lux_dark\": 5, \"sleep_start_hour\": 22}. Changes "
+          "re-interpret all stored history.")
+def activity_settings(updates: dict | None = None) -> dict:
+    return A.save_config(updates) if updates else A.load_config()
+
+
+@mcp.custom_route("/healthz", methods=["GET"])
+async def healthz(_: Request) -> PlainTextResponse:
+    return PlainTextResponse("ok")
+
+
+if __name__ == "__main__":
+    mcp.run(
+        "streamable-http",
+        host="127.0.0.1",
+        port=PORT,
+        streamable_http_path=f"/{SECRET}/mcp",
+        transport_security=TransportSecuritySettings(
+            allowed_hosts=[PUBLIC_HOST, "127.0.0.1:*", "localhost:*"],
+            allowed_origins=[f"https://{PUBLIC_HOST}", "https://claude.ai", "http://127.0.0.1:*", "http://localhost:*"],
+        ),
+    )

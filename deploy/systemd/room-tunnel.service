@@ -1,0 +1,12 @@
+[Unit]
+Description=Cloudflare tunnel for room.evision9.com
+After=network-online.target room-mcp.service
+Wants=room-mcp.service
+
+[Service]
+ExecStart=/home/kotwal/.local/bin/cloudflared --no-autoupdate tunnel run
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

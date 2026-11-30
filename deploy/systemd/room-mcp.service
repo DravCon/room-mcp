@@ -1,0 +1,12 @@
+[Unit]
+Description=Room MCP server (camera + motion)
+After=network-online.target
+
+[Service]
+WorkingDirectory=/home/kotwal/room-mcp
+ExecStart=/home/kotwal/room-mcp/.venv/bin/python /home/kotwal/room-mcp/server.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

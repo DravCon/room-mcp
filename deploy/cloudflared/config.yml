@@ -1,0 +1,6 @@
+tunnel: 4cf626ea-6e98-4d37-ace3-9be57be8fabf
+credentials-file: /home/kotwal/.cloudflared/4cf626ea-6e98-4d37-ace3-9be57be8fabf.json
+ingress:
+  - hostname: room.evision9.com
+    service: http://127.0.0.1:8765
+  - service: http_status:404
