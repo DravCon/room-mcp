@@ -18,3 +18,9 @@ backups/
 *.bak-*
 .lgd-nfy*
 activity_config.json
+spotify_token.json
+.spotify_pkce.json
+*.tmp
+music_log.jsonl
+music_state.json
+music_rules.json

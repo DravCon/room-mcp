@@ -30,6 +30,8 @@ import activity as A
 import detect as D
 import faces as F
 import mood as M
+import music as MU
+import spotify_ctl as SP
 
 HERE = Path(__file__).resolve().parent
 
@@ -66,6 +68,10 @@ def now_iso(ts: float | None = None) -> str:
 
 
 # ---------------------------------------------------------------- motion (PIR)
+
+# IMX708: the 1536x864 sensor mode (picked by default for 720p video) is a centre crop;
+# 2304x1296 is 2x2-binned full field of view, so force it for scans/samples.
+FULL_FOV_RAW = {"size": (2304, 1296)}
 
 class Motion:
     def __init__(self, gpio: int) -> None:
@@ -191,7 +197,7 @@ class Camera:
         """Stream BGR frames to on_frame(frame) until it returns True or time runs out."""
         with self.lock:
             cam = self._open()
-            cam.configure(cam.create_video_configuration(main={"size": size, "format": "RGB888"}))
+            cam.configure(cam.create_video_configuration(main={"size": size, "format": "RGB888"}, raw=FULL_FOV_RAW))
             cam.start()
             try:
                 if "AfMode" in cam.camera_controls:
@@ -211,7 +217,7 @@ class Camera:
         """Two 1280x720 BGR frames `gap` seconds apart plus the first frame's metadata (Lux etc.)."""
         with self.lock:
             cam = self._open()
-            cam.configure(cam.create_video_configuration(main={"size": (1280, 720), "format": "RGB888"}))
+            cam.configure(cam.create_video_configuration(main={"size": (1280, 720), "format": "RGB888"}, raw=FULL_FOV_RAW))
             cam.start()
             try:
                 time.sleep(1.2)  # let auto-exposure settle
@@ -380,6 +386,8 @@ class EntryWatcher:
                 entry["snapshot"] = F.save_snapshot(
                     F.to_jpeg(frame), datetime.fromtimestamp(ts).strftime("%Y%m%d-%H%M%S"))
             F.append_entry(entry)
+            if music is not None:
+                music.on_entry(entry)
             print(f"ENTRY {entry['time']}: {entry['who']}", flush=True)
             if img is not None:
                 threading.Thread(target=self._describe, args=(entry["time"], img), daemon=True).start()
@@ -453,6 +461,44 @@ entries = EntryWatcher()
 moodwatch = MoodWatcher()
 sampler = A.Sampler(camera.grab_pair, motion, D.Detector(), faceid, on_face=moodwatch.on_sampler_face)
 
+
+def _music_activity() -> dict | None:
+    now = datetime.now().astimezone()
+    segs = A.segments(A.read_samples(now - timedelta(hours=3), now))
+    segs = [s for s in segs if s["activity"] != "no_data"]
+    if not segs:
+        return None
+    return {"activity": segs[-1]["activity"], "since": segs[-1]["from"],
+            "since_ts": datetime.fromisoformat(segs[-1]["from"]).timestamp()}
+
+
+def _music_recent(n: int) -> list[dict]:
+    now = datetime.now().astimezone()
+    return A.read_samples(now - timedelta(minutes=5), now)[-n:]
+
+
+def _music_presence() -> float | None:
+    """Last time anyone was detected: PIR motion, or a person/face in the camera readings.
+    (scene_change is left out: the Bluetooth display's screen changes while music plays.)"""
+    t = []
+    if motion.sensor.is_active:
+        t.append(time.time())
+    if motion.last_end or motion.last_start:
+        t.append(max(motion.last_end or 0, motion.last_start or 0))
+    now = datetime.now().astimezone()
+    for s in reversed(A.read_samples(now - timedelta(minutes=60), now)):
+        if s.get("people", 0) > 0 or s.get("face") or s.get("pir", 0) > 0:
+            t.append(s["_ts"])
+            break
+    return max(t) if t else None
+
+
+music = None
+try:
+    music = MU.MusicDirector(_music_activity, _music_recent, _music_presence)
+except Exception as e:  # music must never stop the sensors
+    print(f"MUSIC disabled: {e!r}", flush=True)
+
 # ---------------------------------------------------------------- MCP server
 
 mcp = MCPServer(
@@ -473,7 +519,13 @@ mcp = MCPServer(
         "Mood: whenever the camera recognises an enrolled face it logs a facial-expression mood "
         "estimate (with a quality score) and keeps the best face photo per hour for 14 days. "
         "Use mood_day for 'how was my mood today', mood_at for a time ('how was I at noon'), "
-        "mood_trend for recent days and mood_check for right now."
+        "mood_trend for recent days and mood_check for right now. "
+        "Music: Spotify plays on the Pi's web player through the Bluetooth display, started "
+        "automatically by rules (who enters, at the desk, TV on, room empty for 10 min -> pause and "
+        "resume when someone is back, away/sleeping). music_status shows "
+        "what is playing and recent automatic actions; music_play / music_pause / music_volume "
+        "(low / medium / high) control it; "
+        "music_rules shows or changes the rules."
     ),
 )
 
@@ -795,6 +847,102 @@ def activity_samples(minutes: int = 15) -> list[dict]:
           "re-interpret all stored history.")
 def activity_settings(updates: dict | None = None) -> dict:
     return A.save_config(updates) if updates else A.load_config()
+
+
+# ---------------------------------------------------------------- music tools
+
+def _music() -> MU.MusicDirector:
+    if music is None:
+        raise ToolError("music is not available (see server log)")
+    return music
+
+
+@mcp.tool(description="What music is playing on the room player, whether automatic starts are "
+          "allowed right now (quiet hours, recent manual pause), the current room activity and the "
+          "latest automatic music actions with their reasons.")
+def music_status() -> dict:
+    m = _music()
+    try:
+        m._status()
+    except SP.SpotifyError as e:
+        raise ToolError(str(e))
+    return m.summary()
+
+
+@mcp.tool(description="Play music in the room. Give a Spotify URI (spotify:playlist:..., "
+          "spotify:track:..., spotify:album:...) or a free-text `query` such as 'Arijit Singh "
+          "unplugged' or 'lofi focus' (plays the best match). volume: 'low', 'medium' (default) "
+          "or 'high' (calibrated levels, see music_rules volume_levels) or a number 0-100. With "
+          "neither uri nor query, resumes what was playing. Manual plays ignore quiet hours.")
+def music_play(uri: str | None = None, query: str | None = None, volume: str = "medium") -> dict:
+    m = _music()
+    try:
+        name = None
+        if query and not uri:
+            hits = SP.search(query)
+            if not hits:
+                raise ToolError(f"nothing found on Spotify for {query!r}")
+            uri, name = hits[0]["uri"], f"{hits[0]['name']} ({hits[0]['type']})"
+        ev = m.start(uri, volume, "asked via MCP", name=name, fade=False) if uri else \
+            m.start(None, volume, "resume via MCP", fade=False)
+        return {"started": ev, "now": SP.status()}
+    except SP.SpotifyError as e:
+        raise ToolError(str(e))
+
+
+@mcp.tool(description="Change the room music volume: 'low', 'medium', 'high' (calibrated levels) "
+          "or a number 0-100.")
+def music_volume(volume: str) -> dict:
+    _music()
+    try:
+        v = MU.resolve_volume(volume)
+        SP.set_volume(v)
+        return MU.log_event("volume", volume=v, asked=volume)
+    except SP.SpotifyError as e:
+        raise ToolError(str(e))
+
+
+@mcp.tool(description="Pause the room music. Automatic starts then wait for the manual-pause "
+          "cooldown (default 30 min).")
+def music_pause() -> dict:
+    m = _music()
+    try:
+        ev = m.pause("asked via MCP")
+        m.manual_pause_at = time.time()
+        return ev
+    except SP.SpotifyError as e:
+        raise ToolError(str(e))
+
+
+@mcp.tool(description="Show the automatic music rules, or change them by passing `updates`, e.g. "
+          "{'enabled': false} to turn automation off, {'quiet_hours': [22, 8]}, "
+          "{'manual_pause_cooldown_minutes': 60}, {'desk': {'after_minutes': 15, 'volume': 'low'}}, "
+          "{'volume_levels': {'low': 30, 'medium': 55, 'high': 70}}, "
+          "{'enter': {'Avinash': {'uri': 'spotify:playlist:...', 'name': '...', 'volume': 'medium'}}} "
+          "(enter maps an enrolled person's name to their music; set a person to null to remove), "
+          "{'tv_on_pause': false}, {'stop_on': ['sleeping']}, "
+          "{'empty_room': {'after_minutes': 5, 'resume_within_minutes': 30, 'enabled': true}}. "
+          "Nested dicts are merged.")
+def music_rules(updates: dict | None = None) -> dict:
+    rules = MU.load_rules()
+    if updates:
+        unknown = set(updates) - set(MU.DEFAULT_RULES)
+        if unknown:
+            raise ToolError(f"unknown rule keys: {sorted(unknown)}")
+        for k, v in updates.items():
+            if isinstance(v, dict) and isinstance(rules.get(k), dict):
+                for kk, vv in v.items():
+                    if vv is None:
+                        rules[k].pop(kk, None)
+                    elif isinstance(vv, dict) and isinstance(rules[k].get(kk), dict):
+                        rules[k][kk].update(vv)
+                    else:
+                        rules[k][kk] = vv
+            else:
+                rules[k] = v
+        MU.save_rules(rules)
+        MU.log_event("rules_changed", updates=updates)
+    return rules
 
 
 @mcp.custom_route("/healthz", methods=["GET"])

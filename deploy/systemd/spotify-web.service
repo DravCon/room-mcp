@@ -1,0 +1,13 @@
+[Unit]
+Description=Spotify web player (Chromium) for room music
+After=pipewire-pulse.service wireplumber.service
+
+[Service]
+Environment=WAYLAND_DISPLAY=wayland-0
+ExecStartPre=/bin/sh -c 'for i in $(seq 60); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && exit 0; sleep 2; done; exit 1'
+ExecStart=%h/room-mcp/spotify-web-launch.sh
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -148,9 +148,16 @@ class Sampler:
         tv_mean, tv_std = float(r1.mean()), float(r1.std())
         tv_diff = float(cv2.absdiff(r1, r2).mean())
         tv_ratio = tv_mean / max(frame_mean, 1.0)
-        tv_on = tv_diff >= cfg["tv_diff_on"] or (tv_ratio >= cfg["tv_bright_ratio_on"] and tv_std >= cfg["tv_std_on"])
-
         people = [d for d in dets if d["label"] == "person"]
+        # someone moving in front of the TV makes the frame difference look like a lit screen,
+        # so only trust the difference when no person covers part of the TV area
+        tb = cfg["tv_box"]
+        tv_area = max((tb[2] - tb[0]) * (tb[3] - tb[1]), 1e-6)
+        occluded = max([max(0.0, min(tb[2], p["box"][2]) - max(tb[0], p["box"][0])) *
+                        max(0.0, min(tb[3], p["box"][3]) - max(tb[1], p["box"][1])) / tv_area
+                        for p in people] or [0.0])
+        bright = tv_ratio >= cfg["tv_bright_ratio_on"] and tv_std >= cfg["tv_std_on"]
+        tv_on = bright or (tv_diff >= cfg["tv_diff_on"] and occluded < 0.1)
         at_desk = any(p["box"][3] >= cfg["desk_box_bottom"] and
                       (p["box"][2] - p["box"][0]) * (p["box"][3] - p["box"][1]) >= cfg["desk_box_area"]
                       for p in people)
@@ -188,7 +195,7 @@ class Sampler:
             "gain": round(float(meta.get("AnalogueGain", 0)), 2),
             "frame_mean": round(frame_mean, 1),
             "tv_mean": round(tv_mean, 1), "tv_std": round(tv_std, 1),
-            "tv_ratio": round(tv_ratio, 2), "tv_diff": round(tv_diff, 2), "tv_on": bool(tv_on),
+            "tv_ratio": round(tv_ratio, 2), "tv_diff": round(tv_diff, 2), "tv_occluded": round(occluded, 2), "tv_on": bool(tv_on),
             "people": len(people),
             "person_boxes": [p["box"] for p in people[:4]],
             "at_desk": bool(at_desk),
