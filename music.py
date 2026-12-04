@@ -70,8 +70,9 @@ DEFAULT_RULES = {
              ]},
     "tv_on_pause": False,  # off 2026-12-04: TV detection misfires (sunlight, person in front)
     # pause when nobody has been detected (PIR motion or a person/face on camera) for a while;
-    # if someone shows up again within resume_within_minutes, the same music continues
-    "empty_room": {"enabled": True, "after_minutes": 10, "resume_within_minutes": 30},
+    # if someone is back within resume_within_minutes of last being seen, the same music
+    # continues; after a longer absence their entry music plays instead
+    "empty_room": {"enabled": True, "after_minutes": 3, "resume_within_minutes": 15},
     "stop_on": ["away", "sleeping"],
     "check_seconds": 30,
 }
@@ -198,6 +199,7 @@ class MusicDirector:
         self.recent_samples = recent_samples
         self.last_presence = last_presence
         self.empty_paused_at = 0.0  # music paused because the room was empty (resumable)
+        self.empty_last_seen = 0.0  # when someone was last seen before that pause
         self.lock = threading.RLock()
         self.pi_playing = False        # last seen: music playing on the Pi's player
         self.expect_pause_until = 0.0  # a pause we caused ourselves (don't count as manual)
@@ -317,8 +319,12 @@ class MusicDirector:
         if not self.empty_paused_at:
             return False
         er = rules["empty_room"]
-        if time.time() - self.empty_paused_at > er["resume_within_minutes"] * 60:
+        away_since = self.empty_last_seen or self.empty_paused_at
+        if time.time() - away_since > er["resume_within_minutes"] * 60:
             self.empty_paused_at = 0.0
+            log_event("no_resume", reason=why,
+                      why=f"away {round((time.time() - away_since) / 60)} min "
+                          f"(resume only within {er['resume_within_minutes']} min)")
             return False
         self.empty_paused_at = 0.0
         blocked = self._blocked_reason(rules)
@@ -474,12 +480,12 @@ class MusicDirector:
             seen = self.last_presence()
             if er.get("enabled") and seen and now - seen >= er["after_minutes"] * 60:
                 self.pause(f"nobody detected for {round((now - seen) / 60)} min")
-                self.empty_paused_at = now
+                self.empty_paused_at, self.empty_last_seen = now, seen
                 return
             if activity in rules.get("stop_on", []):
                 self.pause(f"activity is {activity}")
                 if activity == "away":
-                    self.empty_paused_at = now
+                    self.empty_paused_at, self.empty_last_seen = now, seen or now
                 return
         elif self.empty_paused_at and not st.get("playing"):
             seen = self.last_presence()

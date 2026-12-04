@@ -1215,7 +1215,7 @@ def music_pause() -> dict:
           "'playlists' list inside an enter person: each automatic start picks one at random (not the "
           "same as last time) and plays it shuffled from a random track; a list replaces the old one. "
           "{'tv_on_pause': false}, {'stop_on': ['sleeping']}, "
-          "{'empty_room': {'after_minutes': 5, 'resume_within_minutes': 30, 'enabled': true}}. "
+          "{'empty_room': {'after_minutes': 5, 'resume_within_minutes': 15, 'enabled': true}}. "
           "Nested dicts are merged.")
 def music_rules(updates: dict | None = None) -> dict:
     rules = MU.load_rules()
