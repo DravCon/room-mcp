@@ -200,6 +200,7 @@ class MusicDirector:
         self.last_presence = last_presence
         self.empty_paused_at = 0.0  # music paused because the room was empty (resumable)
         self.empty_last_seen = 0.0  # when someone was last seen before that pause
+        self.pending_enter: dict[str, float] = {}  # person -> when their entry was skipped (music playing)
         self.lock = threading.RLock()
         self.pi_playing = False        # last seen: music playing on the Pi's player
         self.expect_pause_until = 0.0  # a pause we caused ourselves (don't count as manual)
@@ -419,6 +420,28 @@ class MusicDirector:
             return
         self.on_entry({"recognised": {person: {"by_appearance": True}}, "by_appearance": True})
 
+    PENDING_ENTER_SECONDS = 600
+
+    def on_seen(self, person: str) -> None:
+        """The camera recognised `person`. If their entry music was skipped in the last 10 min
+        because something was playing, and nothing plays now, start it."""
+        ts = self.pending_enter.get(person)
+        if not ts:
+            return
+        if time.time() - ts > self.PENDING_ENTER_SECONDS:
+            self.pending_enter.pop(person, None)
+            return
+        if self.pi_playing:
+            return
+        try:
+            if self._status().get("playing"):
+                return
+        except Exception:
+            return
+        self.pending_enter.pop(person, None)
+        log_event("enter_retry", reason=f"{person} still here, music stopped since their entry")
+        self.on_entry({"recognised": {person: {}}, "retry": True})
+
     def _on_entry(self, entry: dict) -> None:
         try:
             rules = load_rules()
@@ -445,7 +468,9 @@ class MusicDirector:
                 return
             if self._status().get("playing"):
                 log_event("skip", reason=f"{person_label} entered", why="something is already playing")
+                self.pending_enter[person] = time.time()  # retried by on_seen once it stops
                 return
+            self.pending_enter.pop(person, None)
             r = rules["enter"][person]
             m = pick_music(f"enter:{person}", r)
             self.start(m["uri"], r.get("volume", "medium"), f"{person_label} entered", m.get("name"),

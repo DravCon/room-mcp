@@ -425,6 +425,10 @@ class EntryWatcher:
     # prevent. So also count an arrival when the camera sees a person after >= ENTRY_QUIET_SECONDS
     # with nobody on camera, and recognises them within FACE_ENTRY_WINDOW of that.
     FACE_ENTRY_WINDOW = 15 * 60
+    # Someone arriving while others are already in the room (no fresh visit): a recognised person
+    # not seen for PERSON_GAP_SECONDS counts as arriving, but only if someone ELSE was recognised in
+    # that time (otherwise it is likely the same occupant, just not recognised for a while).
+    PERSON_GAP_SECONDS = 15 * 60
 
     def on_sampler_face(self, frame, face, name: str) -> None:
         self.camera_entry(frame, name, F.annotate(frame, [(face, name)]))
@@ -439,8 +443,11 @@ class EntryWatcher:
         try:
             now = time.time()
             visit = self._visit_start(now)
+            person_arrival = False
             if visit is None or now - visit > self.FACE_ENTRY_WINDOW:
-                return
+                if not self._person_arrival(name, now):
+                    return
+                person_arrival, visit = True, now - self.PERSON_GAP_SECONDS + 180
             # already logged for this visit (PIR entry or an earlier fallback)?
             unnamed = None
             for e in F.read_entries(20):
@@ -465,10 +472,15 @@ class EntryWatcher:
                 entry = {**unnamed, **upd}
                 print(f"ENTRY {unnamed['time']}: named {label}", flush=True)
             else:
-                entry = {"time": now_iso(now), "who": label,
-                         "source": "camera (first person on camera after "
-                                   f"{CAMERA_VISIT_GAP_SECONDS // 60}+ min with nobody seen)",
-                         "visit_started": now_iso(visit)}
+                if person_arrival:
+                    entry = {"time": now_iso(now), "who": label,
+                             "source": f"camera (not seen for {self.PERSON_GAP_SECONDS // 60}+ min, "
+                                       "arrived while others were in the room)"}
+                else:
+                    entry = {"time": now_iso(now), "who": label,
+                             "source": "camera (first person on camera after "
+                                       f"{CAMERA_VISIT_GAP_SECONDS // 60}+ min with nobody seen)",
+                             "visit_started": now_iso(visit)}
                 if matched_by:
                     entry.update({"recognised_by_appearance": name, "matched_by": matched_by,
                                   **(extra or {})})
@@ -482,6 +494,34 @@ class EntryWatcher:
                 music.on_entry({**entry, "recognised": rec, "matched_by": matched_by})
         except Exception as e:
             print(f"ENTRY fallback error: {e!r}", flush=True)
+
+    def _person_arrival(self, name: str, now: float) -> bool:
+        """True if `name` wasn't recognised (face or confident CLIP) in the last PERSON_GAP_SECONDS
+        while someone else was."""
+        since = now - self.PERSON_GAP_SECONDS
+        named: set[str] = set()
+        end = datetime.fromtimestamp(now).astimezone()
+        for smp in A.read_samples(datetime.fromtimestamp(since).astimezone(), end):
+            f = smp.get("face")
+            if f and f != "unknown" and smp["_ts"] < now - 5:
+                named.add(f)
+        try:
+            with CLIP_SHADOW_LOG.open() as fh:
+                lines = fh.readlines()[-200:]
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                r = json.loads(line)
+                if datetime.fromisoformat(r["time"]).timestamp() < since:
+                    continue
+            except Exception:
+                continue
+            for p in r.get("people", []):
+                v = p.get("verdict")
+                if v not in CLIP_GENERIC and p.get("scores", {}).get(v, 0) >= CLIP_MIN_SCORE:
+                    named.add(v)
+        return name not in named and bool(named - {name})
 
     @staticmethod
     def _visit_start(now: float) -> float | None:
@@ -575,6 +615,8 @@ moodwatch = MoodWatcher()
 def _on_sampler_face(frame, face, name: str) -> None:
     moodwatch.on_sampler_face(frame, face, name)
     entries.on_sampler_face(frame, face, name)
+    if music is not None:
+        music.on_seen(name)
 
 
 # --- CLIP appearance check, TEST-ONLY ("shadow") mode: logs what CLIP thinks of each person the
@@ -620,6 +662,8 @@ def _on_sampler_people(frame, people, face) -> None:
                 and face in (None, "unknown", verdict)):
             rec["entry_check"] = True
             entries.on_clip_match(frame, verdict, s[verdict])
+            if music is not None:
+                music.on_seen(verdict)
     if out:
         with CLIP_SHADOW_LOG.open("a") as f:
             f.write(json.dumps({"time": now_iso(now), "face": face, "people": out}) + "\n")
