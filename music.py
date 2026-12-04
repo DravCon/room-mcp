@@ -10,11 +10,15 @@ Rules:
   desk       - at_desk for >= after_minutes and nothing playing -> play focus music
   tv_on      - TV on (2 readings in a row) while music plays on the Pi -> pause
   stop       - activity 'away' or 'sleeping' while music plays on the Pi -> pause
+Variety: a rule may list several "playlists" ([{uri, name}, ...]); each automatic start picks
+one at random (never the same one twice in a row) and plays it shuffled from a random track.
+A rule with only "uri"/"name" still works as a one-playlist list.
 Guards: quiet hours (no automatic start), cooldown after the user pauses by hand,
 fade-in to the target volume, Bluetooth reconnect before playing.
 """
 import json
 import os
+import random
 import subprocess
 import threading
 import time
@@ -116,6 +120,43 @@ def resolve_volume(v, rules: dict | None = None) -> int:
     return max(0, min(100, int(v)))
 
 
+def _read_state() -> dict:
+    try:
+        with open(STATE_PATH) as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def _write_state(**kw) -> None:
+    st = _read_state()
+    st.update(kw)
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE_PATH)
+
+
+def rule_options(rule: dict) -> list[dict]:
+    """The playlists a rule can choose from."""
+    opts = [o for o in (rule.get("playlists") or []) if isinstance(o, dict) and o.get("uri")]
+    if not opts and rule.get("uri"):
+        opts = [{"uri": rule["uri"], "name": rule.get("name")}]
+    return opts
+
+
+def pick_music(key: str, rule: dict) -> dict:
+    """Pick a playlist for a rule at random, avoiding the one this rule played last time."""
+    opts = rule_options(rule)
+    if not opts:
+        raise S.SpotifyError(f"music rule {key!r} has no playlists")
+    picks = _read_state().get("last_pick", {})
+    choice = random.choice([o for o in opts if o["uri"] != picks.get(key)] or opts)
+    picks[key] = choice["uri"]
+    _write_state(last_pick=picks)
+    return choice
+
+
 def _in_hours(h: int, span) -> bool:
     a, b = span
     return (h >= a or h < b) if a > b else (a <= h < b)
@@ -133,12 +174,10 @@ class MusicDirector:
         self.lock = threading.RLock()
         self.pi_playing = False        # last seen: music playing on the Pi's player
         self.expect_pause_until = 0.0  # a pause we caused ourselves (don't count as manual)
-        self._manual_pause_at = 0.0
         try:
-            with open(STATE_PATH) as f:
-                self._manual_pause_at = float(json.load(f).get("manual_pause_at", 0))
-        except (FileNotFoundError, ValueError):
-            pass
+            self._manual_pause_at = float(_read_state().get("manual_pause_at", 0))
+        except (TypeError, ValueError):
+            self._manual_pause_at = 0.0
         self.last_error = None
         self.last_status = None
         threading.Thread(target=self._loop, daemon=True, name="music-director").start()
@@ -150,8 +189,7 @@ class MusicDirector:
     @manual_pause_at.setter
     def manual_pause_at(self, v: float) -> None:
         self._manual_pause_at = v
-        with open(STATE_PATH, "w") as f:  # survives server restarts
-            json.dump({"manual_pause_at": v}, f)
+        _write_state(manual_pause_at=v)  # survives server restarts
 
     # ---------------------------------------------------------------- helpers
 
@@ -200,13 +238,29 @@ class MusicDirector:
         return None
 
     def start(self, uri: str, volume: int, reason: str, name: str | None = None,
-              fade: bool = True) -> dict:
+              fade: bool = True, shuffle: bool = False) -> dict:
+        """shuffle=True: shuffle on and begin at a random track (used by the automatic rules)."""
         with self.lock:
             rules = load_rules()
             self._ensure_output(rules)
             target = resolve_volume(volume, rules)
             first = min(target, 8) if fade else target
-            dev = S.play(uri, volume=first)
+            is_context = bool(uri) and not uri.startswith("spotify:track:")
+            offset = skip = None
+            if shuffle and is_context:
+                total = S.context_size(uri)
+                if total:
+                    offset = random.randrange(total)
+                else:
+                    skip = True  # size unknown: let shuffle choose by skipping the first track
+            dev = S.play(uri, volume=first, shuffle=True if shuffle and is_context else None,
+                         offset=offset)
+            if skip:
+                time.sleep(1.5)
+                try:
+                    S.next_track()
+                except S.SpotifyError as e:
+                    log_event("error", where="shuffle skip", error=str(e))
             if fade and target > first:
                 steps = 6
                 for i in range(1, steps + 1):
@@ -216,7 +270,9 @@ class MusicDirector:
             self.empty_paused_at = 0.0
             if self.manual_pause_at:
                 self.manual_pause_at = 0.0
-            return log_event("play", reason=reason, uri=uri, name=name, volume=target, device=dev)
+            return log_event("play", reason=reason, uri=uri, name=name, volume=target, device=dev,
+                             **({"shuffle": True, "start": offset if offset is not None else "skip"}
+                                if shuffle and is_context else {}))
 
     def pause(self, reason: str) -> dict:
         with self.lock:
@@ -268,7 +324,9 @@ class MusicDirector:
                 log_event("skip", reason=f"{person} entered", why="something is already playing")
                 return
             r = rules["enter"][person]
-            self.start(r["uri"], r.get("volume", "medium"), f"{person} entered", r.get("name"))
+            m = pick_music(f"enter:{person}", r)
+            self.start(m["uri"], r.get("volume", "medium"), f"{person} entered", m.get("name"),
+                       shuffle=True)
         except Exception as e:
             self.last_error = f"{_now()} enter: {e}"
             log_event("error", where="enter", error=str(e))
@@ -318,8 +376,10 @@ class MusicDirector:
             why = self._blocked_reason(rules)
             if why:
                 return  # checked every 30 s; don't flood the log
-            self.start(desk["uri"], desk.get("volume", "low"),
-                       f"at desk {round((now - act['since_ts']) / 60)} min", desk.get("name"))
+            m = pick_music("desk", desk)
+            self.start(m["uri"], desk.get("volume", "low"),
+                       f"at desk {round((now - act['since_ts']) / 60)} min", m.get("name"),
+                       shuffle=True)
 
     def _loop(self) -> None:
         time.sleep(20)

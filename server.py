@@ -980,6 +980,9 @@ def music_pause() -> dict:
           "{'volume_levels': {'low': 30, 'medium': 55, 'high': 70}}, "
           "{'enter': {'Avinash': {'uri': 'spotify:playlist:...', 'name': '...', 'volume': 'medium'}}} "
           "(enter maps an enrolled person's name to their music; set a person to null to remove), "
+          "{'desk': {'playlists': [{'uri': 'spotify:playlist:...', 'name': '...'}, ...]}} or the same "
+          "'playlists' list inside an enter person: each automatic start picks one at random (not the "
+          "same as last time) and plays it shuffled from a random track; a list replaces the old one. "
           "{'tv_on_pause': false}, {'stop_on': ['sleeping']}, "
           "{'empty_room': {'after_minutes': 5, 'resume_within_minutes': 30, 'enabled': true}}. "
           "Nested dicts are merged.")

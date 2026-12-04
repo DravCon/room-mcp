@@ -177,7 +177,7 @@ def status():
     }
 
 
-def play(uri=None, volume=None, shuffle=None, device_hint=None):
+def play(uri=None, volume=None, shuffle=None, device_hint=None, offset=None):
     dev = find_device(device_hint)
     if not dev:
         raise SpotifyError("Pi web player not found in Spotify devices (is spotify-web running?)")
@@ -189,6 +189,8 @@ def play(uri=None, volume=None, shuffle=None, device_hint=None):
     body = None
     if uri:
         body = {"uris": [uri]} if uri.startswith("spotify:track:") else {"context_uri": uri}
+        if offset is not None and "context_uri" in body:
+            body["offset"] = {"position": int(offset)}
     api("PUT", "/me/player/play", body=body, params={"device_id": did})
     return dev["name"]
 
@@ -209,6 +211,25 @@ def search(query, kind="playlist,track,album,artist", limit=5):
 
 def pause():
     api("PUT", "/me/player/pause")
+
+
+def next_track():
+    api("POST", "/me/player/next")
+
+
+def context_size(uri):
+    """Number of tracks in a playlist/album, or None if Spotify won't say (e.g. Spotify-made
+    playlists such as On Repeat return 404 to third-party apps)."""
+    kind, _, cid = uri.partition(":")[2].partition(":")
+    try:
+        if kind == "playlist":
+            r = api("GET", f"/playlists/{cid}", params={"fields": "items(total),tracks(total)"})
+            return ((r or {}).get("items") or (r or {}).get("tracks") or {}).get("total") or None
+        if kind == "album":
+            return ((api("GET", f"/albums/{cid}") or {}).get("tracks") or {}).get("total") or None
+    except SpotifyError:
+        return None
+    return None
 
 
 def set_volume(v):
