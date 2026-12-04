@@ -40,12 +40,33 @@ DEFAULT_RULES = {
     # calibrated by ear 2026-12-02 with the display at full volume (Spotify volume %)
     "volume_levels": {"low": 35, "medium": 55, "high": 70},
     "bluetooth_mac": "22:22:5F:04:D7:12",  # Office Display
+    # each automatic start picks one of "playlists" at random (not the same as last time);
+    # "uri"/"name" is only the fallback when a rule has no list
     "enter": {
-        "Avinash": {"uri": "spotify:playlist:37i9dQZF1EppfAdXd4BKpT", "name": "On Repeat", "volume": "medium"},
+        "Avinash": {"uri": "spotify:playlist:37i9dQZF1EppfAdXd4BKpT", "name": "On Repeat", "volume": "medium",
+                    "playlists": [
+                        {"uri": "spotify:playlist:37i9dQZF1EppfAdXd4BKpT", "name": "On Repeat"},
+                        {"uri": "spotify:playlist:11vGrptiuB7tmiHEfkpE2O", "name": "New Songs Based On Liked Songs"},
+                        {"uri": "spotify:playlist:0bprpLWh8y10hVv7s39BUT", "name": "Arijit Singh Unplugged"},
+                        {"uri": "spotify:playlist:4qrERJNdObaRCxQygUyui0", "name": "Hindi Semi-Classical Movie Songs"},
+                        {"uri": "spotify:playlist:5kFJ6wY0IFkV3N1oLi0Rqs", "name": "ask hindi"},
+                        {"uri": "spotify:playlist:4KAGibGen0mZKjPN327tCK", "name": "fall and winter feels"},
+                    ]},
+        # Aria is 12: only playlists checked to have no explicit tracks
+        "Aria": {"uri": "spotify:playlist:6wMBi7qdDbOKRQr14V1SmG", "name": "Upbeat Pop Hits For Her", "volume": "medium",
+                 "playlists": [
+                     {"uri": "spotify:playlist:6wMBi7qdDbOKRQr14V1SmG", "name": "Upbeat Pop Hits For Her"},
+                     {"uri": "spotify:playlist:4Z48SL8kEjSKQA77zvKDRg", "name": "Disney Family Musical Hits"},
+                 ]},
     },
     "desk": {"enabled": True, "after_minutes": 10,
              "uri": "spotify:playlist:5i8SD3GYSDOvQ0rVL7du9I", "name": "Instrumental Focus Work",
-             "volume": "low"},
+             "volume": "low",
+             "playlists": [
+                 {"uri": "spotify:playlist:5i8SD3GYSDOvQ0rVL7du9I", "name": "Instrumental Focus Work"},
+                 {"uri": "spotify:playlist:0CFuMybe6s77w6QQrJjW7d", "name": "Chillhop Radio (jazz/lofi beats)"},
+                 {"uri": "spotify:playlist:6IjDl5eRczFdgZkKYXhuHZ", "name": "Chillstep 2026"},
+             ]},
     "tv_on_pause": True,
     # pause when nobody has been detected (PIR motion or a person/face on camera) for a while;
     # if someone shows up again within resume_within_minutes, the same music continues
