@@ -111,6 +111,7 @@ class Sampler:
         self.prev_small = None
         self.last_ts = time.time()
         self.last: dict | None = None
+        self.last_clear_tv = False   # tv_on from the last reading where nobody blocked the TV
         self.errors = 0
         threading.Thread(target=self._loop, daemon=True, name="activity-sampler").start()
 
@@ -157,7 +158,13 @@ class Sampler:
                         max(0.0, min(tb[3], p["box"][3]) - max(tb[1], p["box"][1])) / tv_area
                         for p in people] or [0.0])
         bright = tv_ratio >= cfg["tv_bright_ratio_on"] and tv_std >= cfg["tv_std_on"]
-        tv_on = bright or (tv_diff >= cfg["tv_diff_on"] and occluded < 0.1)
+        if occluded < 0.1:
+            tv_on = bright or tv_diff >= cfg["tv_diff_on"]
+            self.last_clear_tv = tv_on
+        else:
+            # blocked (user sitting at the desk covers the TV corner): the box shows the
+            # person, not the screen, so keep the last unblocked reading
+            tv_on = self.last_clear_tv
         at_desk = any(p["box"][3] >= cfg["desk_box_bottom"] and
                       (p["box"][2] - p["box"][0]) * (p["box"][3] - p["box"][1]) >= cfg["desk_box_area"]
                       for p in people)

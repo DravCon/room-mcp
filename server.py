@@ -398,6 +398,61 @@ class EntryWatcher:
             self.busy.release()
 
 
+    # --- fallback: arrival seen by the camera -------------------------------------------------
+    # The PIR entry needs 10 quiet minutes first, which false or out-of-view PIR triggers can
+    # prevent. So also count an arrival when the camera sees a person after >= ENTRY_QUIET_SECONDS
+    # with nobody on camera, and recognises them within FACE_ENTRY_WINDOW of that.
+    FACE_ENTRY_WINDOW = 15 * 60
+
+    def on_sampler_face(self, frame, face, name: str) -> None:
+        try:
+            now = time.time()
+            visit = self._visit_start(now)
+            if visit is None or now - visit > self.FACE_ENTRY_WINDOW:
+                return
+            # already logged for this visit (PIR entry or an earlier fallback)?
+            for e in F.read_entries(20):
+                try:
+                    ets = datetime.fromisoformat(e["time"]).timestamp()
+                except Exception:
+                    continue
+                if ets >= visit - 180 and name in (e.get("recognised") or {}):
+                    return
+            entry = {"time": now_iso(now), "who": name, "recognised": {name: {"frames": 1}},
+                     "source": "camera (first person on camera after "
+                               f"{ENTRY_QUIET_SECONDS // 60}+ min with nobody seen)",
+                     "visit_started": now_iso(visit)}
+            entry["snapshot"] = F.save_snapshot(
+                F.to_jpeg(F.annotate(frame, [(face, name)])),
+                datetime.fromtimestamp(now).strftime("%Y%m%d-%H%M%S"))
+            F.append_entry(entry)
+            if music is not None:
+                music.on_entry(entry)
+            print(f"ENTRY {entry['time']}: {name} (camera fallback)", flush=True)
+        except Exception as e:
+            print(f"ENTRY fallback error: {e!r}", flush=True)
+
+    @staticmethod
+    def _visit_start(now: float) -> float | None:
+        """Start of the current stretch of people on camera, if it began after at least
+        ENTRY_QUIET_SECONDS of camera readings with nobody in them; else None."""
+        end = datetime.fromtimestamp(now).astimezone()
+        samples = A.read_samples(end - timedelta(seconds=ENTRY_QUIET_SECONDS + 1800), end)
+        if not samples:
+            return None
+        seen = [s["_ts"] for s in samples if s.get("people", 0) > 0 or s.get("face")]
+        seen.append(now)  # the reading being taken right now has a face
+        start, prev = None, None
+        for t in seen:
+            if prev is None:
+                if t - samples[0]["_ts"] >= ENTRY_QUIET_SECONDS - 60:
+                    start = t  # nobody for the whole earlier part of the window
+            elif t - prev >= ENTRY_QUIET_SECONDS:
+                start = t
+            prev = t
+        # start must belong to the current stretch: no later gap reset it, which the loop ensures
+        return start
+
     def _describe(self, time_iso: str, img) -> None:
         with self.describing:
             t = time.time()
@@ -459,7 +514,12 @@ def collect_moods(seconds: float, fps: float = 5, max_frames: int = 40) -> M.Col
 
 entries = EntryWatcher()
 moodwatch = MoodWatcher()
-sampler = A.Sampler(camera.grab_pair, motion, D.Detector(), faceid, on_face=moodwatch.on_sampler_face)
+def _on_sampler_face(frame, face, name: str) -> None:
+    moodwatch.on_sampler_face(frame, face, name)
+    entries.on_sampler_face(frame, face, name)
+
+
+sampler = A.Sampler(camera.grab_pair, motion, D.Detector(), faceid, on_face=_on_sampler_face)
 
 
 def _music_activity() -> dict | None:
