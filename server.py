@@ -9,7 +9,9 @@ with one snapshot per entry (snapshots/, capped at 40).
 
 from __future__ import annotations
 
+import contextlib
 import io
+import json
 import os
 import threading
 import time
@@ -53,6 +55,9 @@ PUBLIC_HOST = os.environ.get("ROOM_MCP_HOSTNAME", "room.evision9.com")
 PIR_GPIO = int(os.environ.get("ROOM_MCP_PIR_GPIO", "17"))
 # Motion after this many seconds of no motion counts as someone entering.
 ENTRY_QUIET_SECONDS = int(os.environ.get("ROOM_MCP_ENTRY_QUIET_SECONDS", "600"))
+# camera arrivals: a person on camera after this long with nobody on camera counts as walking in
+# (shorter than the PIR rule because the PIR false-fires; user chose 5 min on 2026-12-04)
+CAMERA_VISIT_GAP_SECONDS = int(os.environ.get("ROOM_MCP_CAMERA_VISIT_GAP_SECONDS", "300"))
 ENTRY_SCAN_SECONDS = int(os.environ.get("ROOM_MCP_ENTRY_SCAN_SECONDS", "20"))
 MATCH_THRESHOLD = float(os.environ.get("ROOM_MCP_MATCH_THRESHOLD", "0.40"))
 # Local vision model (Ollama) used to describe people who are not recognised.
@@ -154,6 +159,19 @@ class Camera:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.cam: Picamera2 | None = None
+        self.waiters = 0  # threads waiting for the camera; background streams give way to them
+
+    @contextlib.contextmanager
+    def _claim(self):
+        self.waiters += 1
+        try:
+            self.lock.acquire()
+        finally:
+            self.waiters -= 1
+        try:
+            yield
+        finally:
+            self.lock.release()
 
     def _open(self) -> Picamera2:
         if self.cam is None:
@@ -161,7 +179,7 @@ class Camera:
         return self.cam
 
     def info(self) -> dict:
-        with self.lock:
+        with self._claim():
             cams = Picamera2.global_camera_info()
             cam = self._open()
             props = cam.camera_properties
@@ -178,7 +196,7 @@ class Camera:
 
     def capture_jpeg(self, resolution: str, autofocus: bool) -> bytes:
         size = RESOLUTIONS[resolution]
-        with self.lock:
+        with self._claim():
             cam = self._open()
             cam.configure(cam.create_still_configuration(main={"size": size}))
             cam.options["quality"] = 85
@@ -193,9 +211,11 @@ class Camera:
             finally:
                 cam.stop()
 
-    def scan(self, seconds: float, fps: float, on_frame, size: tuple[int, int] = (1280, 720)) -> None:
-        """Stream BGR frames to on_frame(frame) until it returns True or time runs out."""
-        with self.lock:
+    def scan(self, seconds: float, fps: float, on_frame, size: tuple[int, int] = (1280, 720),
+             background: bool = False) -> None:
+        """Stream BGR frames to on_frame(frame) until it returns True or time runs out.
+        background=True: stop as soon as another user is waiting for the camera."""
+        with (self.lock if background else self._claim()):
             cam = self._open()
             cam.configure(cam.create_video_configuration(main={"size": size, "format": "RGB888"}, raw=FULL_FOV_RAW))
             cam.start()
@@ -205,6 +225,8 @@ class Camera:
                 time.sleep(0.4)
                 end = time.time() + seconds
                 while time.time() < end:
+                    if background and self.waiters:
+                        break
                     t0 = time.time()
                     if on_frame(cam.capture_array("main")):
                         break
@@ -215,7 +237,7 @@ class Camera:
 
     def grab_pair(self, gap: float = 1.5):
         """Two 1280x720 BGR frames `gap` seconds apart plus the first frame's metadata (Lux etc.)."""
-        with self.lock:
+        with self._claim():
             cam = self._open()
             cam.configure(cam.create_video_configuration(main={"size": (1280, 720), "format": "RGB888"}, raw=FULL_FOV_RAW))
             cam.start()
@@ -405,39 +427,68 @@ class EntryWatcher:
     FACE_ENTRY_WINDOW = 15 * 60
 
     def on_sampler_face(self, frame, face, name: str) -> None:
+        self.camera_entry(frame, name, F.annotate(frame, [(face, name)]))
+
+    def on_clip_match(self, frame, name: str, score: float) -> None:
+        """CLIP recognised someone by appearance (head/beard), e.g. looking down or turned away."""
+        self.camera_entry(frame, name, frame, matched_by="appearance (CLIP)",
+                          extra={"clip_score": round(score, 3)})
+
+    def camera_entry(self, frame, name: str, annotated, matched_by: str | None = None,
+                     extra: dict | None = None) -> None:
         try:
             now = time.time()
             visit = self._visit_start(now)
             if visit is None or now - visit > self.FACE_ENTRY_WINDOW:
                 return
             # already logged for this visit (PIR entry or an earlier fallback)?
+            unnamed = None
             for e in F.read_entries(20):
                 try:
                     ets = datetime.fromisoformat(e["time"]).timestamp()
                 except Exception:
                     continue
-                if ets >= visit - 180 and name in (e.get("recognised") or {}):
+                if ets < visit - 180:
+                    continue
+                if name in (e.get("recognised") or {}) or e.get("recognised_by_appearance") == name:
                     return
-            entry = {"time": now_iso(now), "who": name, "recognised": {name: {"frames": 1}},
-                     "source": "camera (first person on camera after "
-                               f"{ENTRY_QUIET_SECONDS // 60}+ min with nobody seen)",
-                     "visit_started": now_iso(visit)}
-            entry["snapshot"] = F.save_snapshot(
-                F.to_jpeg(F.annotate(frame, [(face, name)])),
-                datetime.fromtimestamp(now).strftime("%Y%m%d-%H%M%S"))
-            F.append_entry(entry)
+                if not e.get("recognised") and e.get("who") != "error":
+                    unnamed = e  # a PIR entry for this visit where no face matched
+            label = f"{name} (by {matched_by})" if matched_by else name
+            rec = {name: {"frames": 1, **({"matched_by": matched_by} if matched_by else {}),
+                          **(extra or {})}}
+            if unnamed is not None:
+                # name the PIR entry instead of logging a second one
+                upd = {"who": label, "recognised_by_appearance": name, "named_at": now_iso(now),
+                       **({"matched_by": matched_by} if matched_by else {"recognised": rec})}
+                F.update_entry(unnamed["time"], upd)
+                entry = {**unnamed, **upd}
+                print(f"ENTRY {unnamed['time']}: named {label}", flush=True)
+            else:
+                entry = {"time": now_iso(now), "who": label,
+                         "source": "camera (first person on camera after "
+                                   f"{CAMERA_VISIT_GAP_SECONDS // 60}+ min with nobody seen)",
+                         "visit_started": now_iso(visit)}
+                if matched_by:
+                    entry.update({"recognised_by_appearance": name, "matched_by": matched_by,
+                                  **(extra or {})})
+                else:
+                    entry["recognised"] = rec
+                entry["snapshot"] = F.save_snapshot(
+                    F.to_jpeg(annotated), datetime.fromtimestamp(now).strftime("%Y%m%d-%H%M%S"))
+                F.append_entry(entry)
+                print(f"ENTRY {entry['time']}: {label} (camera fallback)", flush=True)
             if music is not None:
-                music.on_entry(entry)
-            print(f"ENTRY {entry['time']}: {name} (camera fallback)", flush=True)
+                music.on_entry({**entry, "recognised": rec, "matched_by": matched_by})
         except Exception as e:
             print(f"ENTRY fallback error: {e!r}", flush=True)
 
     @staticmethod
     def _visit_start(now: float) -> float | None:
         """Start of the current stretch of people on camera, if it began after at least
-        ENTRY_QUIET_SECONDS of camera readings with nobody in them; else None."""
+        CAMERA_VISIT_GAP_SECONDS of camera readings with nobody in them; else None."""
         end = datetime.fromtimestamp(now).astimezone()
-        samples = A.read_samples(end - timedelta(seconds=ENTRY_QUIET_SECONDS + 1800), end)
+        samples = A.read_samples(end - timedelta(seconds=CAMERA_VISIT_GAP_SECONDS + 1800), end)
         if not samples:
             return None
         seen = [s["_ts"] for s in samples if s.get("people", 0) > 0 or s.get("face")]
@@ -445,9 +496,9 @@ class EntryWatcher:
         start, prev = None, None
         for t in seen:
             if prev is None:
-                if t - samples[0]["_ts"] >= ENTRY_QUIET_SECONDS - 60:
+                if t - samples[0]["_ts"] >= CAMERA_VISIT_GAP_SECONDS - 60:
                     start = t  # nobody for the whole earlier part of the window
-            elif t - prev >= ENTRY_QUIET_SECONDS:
+            elif t - prev >= CAMERA_VISIT_GAP_SECONDS:
                 start = t
             prev = t
         # start must belong to the current stretch: no later gap reset it, which the loop ensures
@@ -459,6 +510,13 @@ class EntryWatcher:
             text = describe_person(img)
         F.update_entry(time_iso, {"description": text, "description_seconds": round(time.time() - t)})
         print(f"ENTRY {time_iso} described: {text}", flush=True)
+        # no face matched; does the description fit someone (e.g. bald + beard)?
+        name = F.appearance_match(text)
+        if name:
+            F.update_entry(time_iso, {"who": f"{name} (by appearance)", "recognised_by_appearance": name})
+            print(f"ENTRY {time_iso}: {name} by appearance", flush=True)
+            if music is not None:
+                music.on_appearance(name)
 
 
 class MoodWatcher:
@@ -519,7 +577,56 @@ def _on_sampler_face(frame, face, name: str) -> None:
     entries.on_sampler_face(frame, face, name)
 
 
-sampler = A.Sampler(camera.grab_pair, motion, D.Detector(), faceid, on_face=_on_sampler_face)
+# --- CLIP appearance check, TEST-ONLY ("shadow") mode: logs what CLIP thinks of each person the
+# camera sees next to the face match, to measure accuracy before it is allowed to drive music.
+CLIP_SHADOW_LOG = HERE / "clip_shadow.jsonl"
+CLIP_SHADOW_DIR = HERE / "clip_test"
+CLIP_SHADOW_MAX_CROPS = 300
+CLIP_MIN_SCORE = float(os.environ.get("ROOM_MCP_CLIP_MIN_SCORE", "0.9"))
+CLIP_GENERIC = {"woman", "girl", "other man", "nobody"}
+_clip = None
+_clip_last_crop: dict = {}
+try:
+    import clipid as CL
+    _clip = CL.ClipID()
+    CLIP_SHADOW_DIR.mkdir(exist_ok=True)
+except Exception as e:  # never stop the sensors
+    print(f"CLIP disabled: {e!r}", flush=True)
+
+
+def _on_sampler_people(frame, people, face) -> None:
+    if _clip is None:
+        return
+    now = time.time()
+    out = []
+    for i, p in enumerate(people[:2]):
+        crop = CL.head_crop(frame, p["box"])
+        if crop.size == 0 or min(crop.shape[:2]) < 24:
+            continue
+        s = _clip.score(crop)
+        verdict = max(_clip.labels, key=s.get)
+        rec = {"box": [round(x, 3) for x in p["box"]], "scores": s, "verdict": verdict}
+        # keep a few crops so the test can be checked by eye (at most one per verdict per 5 min)
+        if (now - _clip_last_crop.get(verdict, 0) >= 300
+                and len(list(CLIP_SHADOW_DIR.glob("*.jpg"))) < CLIP_SHADOW_MAX_CROPS):
+            name = f"{datetime.fromtimestamp(now).strftime('%Y%m%d-%H%M%S')}-{i}-{verdict.replace(' ', '_')}.jpg"
+            (CLIP_SHADOW_DIR / name).write_bytes(F.to_jpeg(crop, 85))
+            rec["crop"] = name
+            _clip_last_crop[verdict] = now
+        out.append(rec)
+        # LIVE: a confident match for a named person counts as recognising them, unless the face
+        # matcher just recognised someone else in the frame
+        if (verdict not in CLIP_GENERIC and s[verdict] >= CLIP_MIN_SCORE
+                and face in (None, "unknown", verdict)):
+            rec["entry_check"] = True
+            entries.on_clip_match(frame, verdict, s[verdict])
+    if out:
+        with CLIP_SHADOW_LOG.open("a") as f:
+            f.write(json.dumps({"time": now_iso(now), "face": face, "people": out}) + "\n")
+
+
+sampler = A.Sampler(camera.grab_pair, motion, D.Detector(), faceid, on_face=_on_sampler_face,
+                    on_people=_on_sampler_people)
 
 
 def _music_activity() -> dict | None:
@@ -558,6 +665,130 @@ try:
     music = MU.MusicDirector(_music_activity, _music_recent, _music_presence)
 except Exception as e:  # music must never stop the sensors
     print(f"MUSIC disabled: {e!r}", flush=True)
+
+class GestureWatcher:
+    """Streams the camera at ~6 fps while someone is around and turns held hand gestures into
+    music commands (gestures.ACTIONS). TEST mode (default) only logs what it would do, to
+    gestures.jsonl, with an annotated picture per trigger in gesture_test/.
+    ROOM_MCP_GESTURES=live makes it act; =off disables it."""
+
+    LOG = HERE / "gestures.jsonl"
+    PIC_DIR = HERE / "gesture_test"
+    MAX_PICS = 200
+    FPS = 10
+    CHUNK_SECONDS = 20
+    PRESENCE_SECONDS = 120
+
+    def __init__(self) -> None:
+        import gestures as G
+        self.G = G
+        self.hg = G.HandGestures()
+        self.tracker = G.HoldTracker()
+        self.mode = os.environ.get("ROOM_MCP_GESTURES", "test")
+        self.hold = None  # current hold being summarised
+        self.frames = 0
+        self.busy_ms = 0.0
+        self.stats_at = time.time()
+        self._presence = (0.0, None)
+        self.PIC_DIR.mkdir(exist_ok=True)
+        threading.Thread(target=self._run, daemon=True, name="gestures").start()
+
+    def _log(self, rec: dict) -> None:
+        with self.LOG.open("a") as f:
+            f.write(json.dumps({"time": now_iso(time.time()), **rec}) + "\n")
+
+    def _someone_here(self) -> bool:
+        now = time.time()
+        if now - self._presence[0] > 10:  # reading the samples file: at most every 10 s
+            self._presence = (now, _music_presence())
+        seen = self._presence[1]
+        return bool(seen) and now - seen < self.PRESENCE_SECONDS
+
+    def _run(self) -> None:
+        time.sleep(60)  # let the sampler and the rest start first
+        while True:
+            try:
+                if camera.waiters or not self._someone_here():
+                    time.sleep(2 if not camera.waiters else 0.3)
+                    continue
+                camera.scan(self.CHUNK_SECONDS, self.FPS, self._on_frame, background=True)
+                self._end_hold()
+                self.hg.tracked = []
+                time.sleep(0.3)  # let anyone waiting take the camera
+            except Exception as e:
+                print(f"GESTURE error: {e!r}", flush=True)
+                time.sleep(10)
+            if time.time() - self.stats_at > 600 and self.frames:
+                print(f"GESTURE {self.frames} frames, {self.busy_ms / self.frames:.0f} ms each", flush=True)
+                self.frames, self.busy_ms, self.stats_at = 0, 0.0, time.time()
+
+    def _on_frame(self, frame) -> bool:
+        t0 = time.time()
+        hands = self.hg.detect(frame)
+        hand = max(hands, key=lambda h: h["size_px"]) if hands else None
+        g = hand["gesture"] if hand else None
+        if g and self.hold and g == self.hold["gesture"] and t0 - self.hold["last"] <= 0.5:
+            self.hold["frames"] += 1
+            self.hold["last"] = t0
+            self.hold["max_size_px"] = max(self.hold["max_size_px"], hand["size_px"])
+        elif g or (self.hold and t0 - self.hold["last"] > 0.5):
+            # a brief unreadable frame doesn't end a hold (same as HoldTracker)
+            self._end_hold()
+            if g:
+                self.hold = {"gesture": g, "start": t0, "last": t0, "frames": 1, "max_size_px": hand["size_px"],
+                             "conf": hand["conf"], "fingers": hand["fingers"], "fired": False,
+                             "thumb_angle_from_up": hand.get("thumb_angle_from_up"),
+                             "hand_angle_from_up": hand.get("hand_angle_from_up")}
+        fired = self.tracker.update(g, t0)
+        if fired:
+            self._fire(fired, frame, hands, hand)
+        self.frames += 1
+        self.busy_ms += (time.time() - t0) * 1000
+        return False
+
+    def _end_hold(self) -> None:
+        h, self.hold = self.hold, None
+        if h and h["frames"] >= 2:
+            self._log({"event": "hold", "gesture": h["gesture"], "seconds": round(time.time() - h["start"], 1),
+                       "frames": h["frames"], "fired": h["fired"], "size_px": h["max_size_px"],
+                       "conf": h["conf"], "fingers": h["fingers"],
+                       "thumb_angle_from_up": h.get("thumb_angle_from_up"),
+                       "hand_angle_from_up": h.get("hand_angle_from_up")})
+
+    def _fire(self, gesture: str, frame, hands, hand) -> None:
+        action = self.G.ACTIONS[gesture]
+        if self.hold:
+            self.hold["fired"] = True
+        if self.mode == "live" and music is not None:
+            # act first (in its own thread, once); the face check and picture come after
+            def act():
+                try:
+                    r = music.gesture(action)
+                    self._log({"event": "acted", "gesture": gesture,
+                               **{k: v for k, v in r.items() if k not in ("event", "time")}})
+                except Exception as e:
+                    self._log({"event": "act_error", "gesture": gesture, "error": str(e)})
+            threading.Thread(target=act, daemon=True, name="gesture-act").start()
+        try:
+            face_visible = len(faceid.detect(frame)) > 0
+        except Exception:
+            face_visible = None
+        rec = {"event": "trigger", "gesture": gesture, "action": action, "mode": self.mode,
+               "face_visible": face_visible, "size_px": hand["size_px"], "conf": hand["conf"]}
+        if len(list(self.PIC_DIR.glob("*.jpg"))) < self.MAX_PICS:
+            name = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{gesture}.jpg"
+            (self.PIC_DIR / name).write_bytes(F.to_jpeg(self.G.draw(frame, hands), 80))
+            rec["picture"] = name
+        self._log(rec)
+        print(f"GESTURE {gesture} -> {action} ({self.mode})", flush=True)
+
+
+gesturewatch = None
+if os.environ.get("ROOM_MCP_GESTURES", "test") != "off":
+    try:
+        gesturewatch = GestureWatcher()
+    except Exception as e:  # never stop the sensors
+        print(f"GESTURES disabled: {e!r}", flush=True)
 
 # ---------------------------------------------------------------- MCP server
 

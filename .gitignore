@@ -24,3 +24,9 @@ spotify_token.json
 music_log.jsonl
 music_state.json
 music_rules.json
+
+# CLIP test-only mode output (images of people; never commit)
+clip_shadow.jsonl
+clip_test/
+gesture_test/
+gestures.jsonl

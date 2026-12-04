@@ -25,6 +25,7 @@ import time
 from datetime import datetime, timedelta
 
 import spotify_ctl as S
+import webplayer as WP
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RULES_PATH = os.path.join(HERE, "music_rules.json")
@@ -67,13 +68,16 @@ DEFAULT_RULES = {
                  {"uri": "spotify:playlist:0CFuMybe6s77w6QQrJjW7d", "name": "Chillhop Radio (jazz/lofi beats)"},
                  {"uri": "spotify:playlist:6IjDl5eRczFdgZkKYXhuHZ", "name": "Chillstep 2026"},
              ]},
-    "tv_on_pause": True,
+    "tv_on_pause": False,  # off 2026-12-04: TV detection misfires (sunlight, person in front)
     # pause when nobody has been detected (PIR motion or a person/face on camera) for a while;
     # if someone shows up again within resume_within_minutes, the same music continues
     "empty_room": {"enabled": True, "after_minutes": 10, "resume_within_minutes": 30},
     "stop_on": ["away", "sleeping"],
     "check_seconds": 30,
 }
+
+
+GESTURE_VOLUME_STEP = 10  # volume points per thumbs up / down
 
 
 def load_rules() -> dict:
@@ -185,6 +189,8 @@ def _in_hours(h: int, span) -> bool:
 
 class MusicDirector:
     def __init__(self, current_activity, recent_samples, last_presence) -> None:
+        self._gesture_volume, self._gesture_volume_at = None, 0.0
+        self._volume_lock = threading.Lock()
         """current_activity() -> {'activity': str, 'since_ts': float} or None.
         recent_samples(n) -> the last n raw activity readings (dicts with 'tv_on').
         last_presence() -> unix time someone was last detected (PIR or camera), or None."""
@@ -282,11 +288,15 @@ class MusicDirector:
                     S.next_track()
                 except S.SpotifyError as e:
                     log_event("error", where="shuffle skip", error=str(e))
+            self._gesture_volume = None  # volume is changing: re-read it on the next thumbs up/down
+            log_event("starting", reason=reason, uri=uri, name=name, first_volume=first, target=target)
             if fade and target > first:
+                _write_state(fade_target=target)  # finished on restart if the fade gets cut off
                 steps = 6
                 for i in range(1, steps + 1):
                     time.sleep(rules["fade_seconds"] / steps)
                     S.set_volume(first + (target - first) * i // steps)
+            _write_state(fade_target=None)
             self.pi_playing = True
             self.empty_paused_at = 0.0
             if self.manual_pause_at:
@@ -321,11 +331,87 @@ class MusicDirector:
         log_event("resume", reason=why)
         return True
 
+    def gesture(self, action: str) -> dict:
+        """A hand gesture seen by the camera. Counts as the user's own control: a gesture
+        pause starts the manual-pause cooldown, a gesture resume clears it.
+        Fast path: click the Pi web player's own buttons (~0.1 s, see webplayer.py) and don't
+        wait for self.lock (a tick or a fade can hold it for seconds). Falls back to the Web API."""
+        t0 = time.time()
+
+        def done(**kw):
+            return log_event("gesture", ms=round((time.time() - t0) * 1000), **kw)
+
+        if action == "pause_resume":
+            try:
+                playing = WP.state()["playing"]
+                via = "player"
+            except Exception:
+                playing, via = bool(self._status().get("playing")), "api"
+            if playing:
+                self.expect_pause_until = time.time() + 90
+                if via == "player":
+                    try:
+                        WP.click("playpause")
+                    except Exception:
+                        via = "api"
+                if via == "api":
+                    S.pause()
+                self.pi_playing = False
+                self.empty_paused_at = 0.0
+                self.manual_pause_at = time.time()
+                return done(action="pause", via=via)
+            if via == "player":
+                try:
+                    WP.click("playpause")
+                except Exception:
+                    via = "api"
+            if via == "api":
+                self._ensure_output(load_rules())
+                S.play()
+            self.pi_playing = True
+            self.empty_paused_at = 0.0
+            self.manual_pause_at = 0.0
+            return done(action="resume", via=via)
+        if action == "next":
+            try:
+                WP.click("next")
+                return done(action="next", via="player")
+            except Exception:
+                S.next_track()
+                return done(action="next", via="api")
+        if action in ("volume_up", "volume_down"):
+            with self._volume_lock:  # held thumbs step once a second; keep steps in order
+                step = GESTURE_VOLUME_STEP if action == "volume_up" else -GESTURE_VOLUME_STEP
+                try:  # fast path: the Pi player's own volume slider (~10-40 ms)
+                    cur = WP.get_volume()
+                    new = max(10, min(100, cur + step))
+                    WP.set_volume(new)
+                    via = "player"
+                except Exception:
+                    cur = self._gesture_volume
+                    if cur is None or time.time() - self._gesture_volume_at > 120:
+                        cur = self._status().get("volume") or 0  # only when the remembered value is old
+                    new = max(10, min(100, cur + step))
+                    S.set_volume(new)
+                    via = "api"
+                self._gesture_volume, self._gesture_volume_at = new, time.time()
+                return done(action=action, volume=new, was=cur, via=via)
+        return done(action=action, skipped="unknown action")
+
     # ---------------------------------------------------------------- triggers
 
     def on_entry(self, entry: dict) -> None:
         """Called by the entry watcher for every logged entry."""
         threading.Thread(target=self._on_entry, args=(entry,), daemon=True, name="music-entry").start()
+
+    def on_appearance(self, person: str, within_minutes: float = 3) -> None:
+        """A person identified from the description of an unrecognised face (minutes after
+        they came in). Treat it as their entry, but only if someone is still in the room."""
+        seen = self.last_presence()
+        if not seen or time.time() - seen > within_minutes * 60:
+            log_event("skip", reason=f"{person} entered (by appearance)", why="nobody in the room any more")
+            return
+        self.on_entry({"recognised": {person: {"by_appearance": True}}, "by_appearance": True})
 
     def _on_entry(self, entry: dict) -> None:
         try:
@@ -334,19 +420,29 @@ class MusicDirector:
             if not people:
                 return
             person = people[0]
+            if entry.get("matched_by"):
+                person_label = f"{person} (by {entry['matched_by']})"
+            elif entry.get("by_appearance"):
+                person_label = f"{person} (by appearance)"
+            else:
+                person_label = person
             with self.lock:
-                if self._try_resume(rules, f"{person} came back"):
+                if self.manual_pause_at:
+                    # they left and came back: a pause made before leaving no longer blocks music
+                    self.manual_pause_at = 0.0
+                    log_event("pause_block_cleared", reason=f"{person_label} entered")
+                if self._try_resume(rules, f"{person_label} came back"):
                     return
             why = self._blocked_reason(rules)
             if why:
-                log_event("skip", reason=f"{person} entered", why=why)
+                log_event("skip", reason=f"{person_label} entered", why=why)
                 return
             if self._status().get("playing"):
-                log_event("skip", reason=f"{person} entered", why="something is already playing")
+                log_event("skip", reason=f"{person_label} entered", why="something is already playing")
                 return
             r = rules["enter"][person]
             m = pick_music(f"enter:{person}", r)
-            self.start(m["uri"], r.get("volume", "medium"), f"{person} entered", m.get("name"),
+            self.start(m["uri"], r.get("volume", "medium"), f"{person_label} entered", m.get("name"),
                        shuffle=True)
         except Exception as e:
             self.last_error = f"{_now()} enter: {e}"
@@ -402,8 +498,23 @@ class MusicDirector:
                        f"at desk {round((now - act['since_ts']) / 60)} min", m.get("name"),
                        shuffle=True)
 
+    def _finish_cut_fade(self) -> None:
+        """A restart during a fade-in leaves the music nearly silent: finish it."""
+        target = _read_state().get("fade_target")
+        if not target:
+            return
+        _write_state(fade_target=None)
+        st = self._status()
+        if st.get("playing") and (st.get("volume") or 0) < target:
+            S.set_volume(target)
+            log_event("fade_finished_after_restart", volume=target, was=st.get("volume"))
+
     def _loop(self) -> None:
         time.sleep(20)
+        try:
+            self._finish_cut_fade()
+        except Exception as e:
+            log_event("error", where="finish fade", error=str(e))
         while True:
             try:
                 with self.lock:

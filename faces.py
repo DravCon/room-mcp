@@ -170,3 +170,29 @@ def read_entries(limit: int) -> list[dict]:
         except json.JSONDecodeError:
             pass
     return out
+
+
+# ---------------------------------------------------------------- recognition by appearance
+# Fallback when no face matched: the local vision model's one-line description of the person
+# is checked against a few features. A person matches only if ALL groups match (each group =
+# any of its words), and nothing in the description is a negation such as "no beard".
+APPEARANCE_RULES = {
+    "Avinash": [
+        (r"\b(man|male|gentleman|guy)\b",),
+        (r"\bbeard(ed)?\b",),
+        (r"\bbald(ing)?\b", r"\b(white|grey|gray|silver)[- ]?(haired|hair|beard)\b"),
+    ],
+}
+_NEGATED = re.compile(r"\b(no|without|clean[- ]shaven)\b[^,.;]{0,15}\b(beard|bald)", re.I)
+
+
+def appearance_match(description: str | None) -> str | None:
+    """Name of the enrolled person a description fits, or None (also None if it fits several)."""
+    if not description or description.startswith("("):
+        return None
+    text = description.lower()
+    if _NEGATED.search(text) or "clean-shaven" in text or "clean shaven" in text:
+        return None
+    hits = [name for name, groups in APPEARANCE_RULES.items()
+            if all(any(re.search(p, text) for p in g) for g in groups)]
+    return hits[0] if len(hits) == 1 else None
