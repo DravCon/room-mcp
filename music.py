@@ -507,7 +507,11 @@ class MusicDirector:
                 self.pause(f"nobody detected for {round((now - seen) / 60)} min")
                 self.empty_paused_at, self.empty_last_seen = now, seen
                 return
-            if activity in rules.get("stop_on", []):
+            # The activity label lags: a return shorter than min_segment_minutes stays
+            # folded into 'away'. Fresh presence wins over a stale 'away', otherwise
+            # this pause and the "someone is back" resume below alternate every tick.
+            fresh = seen and now - seen < er["after_minutes"] * 60
+            if activity in rules.get("stop_on", []) and not (activity == "away" and fresh):
                 self.pause(f"activity is {activity}")
                 if activity == "away":
                     self.empty_paused_at, self.empty_last_seen = now, seen or now
