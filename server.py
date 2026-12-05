@@ -13,6 +13,7 @@ import contextlib
 import io
 import json
 import os
+import sys
 import threading
 import time
 from collections import Counter, deque
@@ -152,6 +153,7 @@ class Motion:
 
 # ---------------------------------------------------------------- camera
 
+CAPTURE_TIMEOUT = 10  # seconds to wait for one frame before treating the camera as hung
 RESOLUTIONS = {"low": (1280, 720), "medium": (2304, 1296), "high": (4608, 2592)}
 
 
@@ -177,6 +179,33 @@ class Camera:
         if self.cam is None:
             self.cam = Picamera2()
         return self.cam
+
+    def _reset(self, why: str) -> None:
+        """Drop a camera that stopped delivering frames (seen 2026-12-05 during an undervoltage dip:
+        capture_array waited forever holding the lock, freezing samples, entries and gestures).
+        stop/close can hang too, so they run in a helper thread; the process watchdog covers the rest."""
+        print(f"CAMERA reset: {why}", flush=True)
+        cam, self.cam = self.cam, None
+        if cam is not None:
+            def _close():
+                try:
+                    cam.stop()
+                except Exception:
+                    pass
+                try:
+                    cam.close()
+                except Exception:
+                    pass
+            t = threading.Thread(target=_close, daemon=True, name="camera-close")
+            t.start()
+            t.join(15)
+
+    def _stop(self, cam: Picamera2) -> None:
+        """For `finally:` after streaming: stop normally, or reset if a capture timed out."""
+        if isinstance(sys.exc_info()[1], TimeoutError):
+            self._reset(f"no frame within {CAPTURE_TIMEOUT} s")
+        else:
+            cam.stop()
 
     def info(self) -> dict:
         with self._claim():
@@ -204,12 +233,12 @@ class Camera:
             try:
                 time.sleep(1.0)  # let auto-exposure / white balance settle
                 if autofocus and "AfMode" in cam.camera_controls:
-                    cam.autofocus_cycle()
+                    cam.autofocus_cycle(wait=CAPTURE_TIMEOUT)
                 buf = io.BytesIO()
-                cam.capture_file(buf, format="jpeg")
+                cam.capture_file(buf, format="jpeg", wait=CAPTURE_TIMEOUT)
                 return buf.getvalue()
             finally:
-                cam.stop()
+                self._stop(cam)
 
     def scan(self, seconds: float, fps: float, on_frame, size: tuple[int, int] = (1280, 720),
              background: bool = False) -> None:
@@ -228,11 +257,11 @@ class Camera:
                     if background and self.waiters:
                         break
                     t0 = time.time()
-                    if on_frame(cam.capture_array("main")):
+                    if on_frame(cam.capture_array("main", wait=CAPTURE_TIMEOUT)):
                         break
                     time.sleep(max(0.0, 1 / fps - (time.time() - t0)))
             finally:
-                cam.stop()
+                self._stop(cam)
 
 
     def grab_pair(self, gap: float = 1.5):
@@ -243,17 +272,17 @@ class Camera:
             cam.start()
             try:
                 time.sleep(1.2)  # let auto-exposure settle
-                req = cam.capture_request()
+                req = cam.capture_request(wait=CAPTURE_TIMEOUT)
                 try:
                     f1 = req.make_array("main")
                     meta = req.get_metadata()
                 finally:
                     req.release()
                 time.sleep(gap)
-                f2 = cam.capture_array("main")
+                f2 = cam.capture_array("main", wait=CAPTURE_TIMEOUT)
                 return f1, f2, meta
             finally:
-                cam.stop()
+                self._stop(cam)
 
 
 motion = Motion(PIR_GPIO)
@@ -673,6 +702,23 @@ sampler = A.Sampler(camera.grab_pair, motion, D.Detector(), faceid, on_face=_on_
                     on_people=_on_sampler_people)
 
 
+WATCHDOG_SECONDS = 300
+
+
+def _watchdog() -> None:
+    """Exit (systemd restarts us) if the sampler has not managed a reading for 5 min, e.g. the
+    camera hung. On 2026-12-05 it hung at 01:34 and nothing noticed, so no music that morning."""
+    while True:
+        time.sleep(30)
+        stale = time.time() - sampler.last_ok
+        if stale > WATCHDOG_SECONDS:
+            print(f"WATCHDOG: no activity sample for {stale:.0f} s, restarting the service", flush=True)
+            os._exit(1)
+
+
+threading.Thread(target=_watchdog, daemon=True, name="watchdog").start()
+
+
 def _music_activity() -> dict | None:
     now = datetime.now().astimezone()
     segs = A.segments(A.read_samples(now - timedelta(hours=3), now))
@@ -766,15 +812,37 @@ class GestureWatcher:
                 print(f"GESTURE {self.frames} frames, {self.busy_ms / self.frames:.0f} ms each", flush=True)
                 self.frames, self.busy_ms, self.stats_at = 0, 0.0, time.time()
 
+    # Hands resting at the desk / chest / cheek look like gestures (seen in a meeting 2026-12-04).
+    # Deliberate gestures are raised: the hand's top must be in the upper part of the frame, and an
+    # open palm must be big (close to the camera). The resting ones were all below or smaller.
+    MAX_HAND_TOP = 0.55  # fraction of frame height (0 = top)
+    MIN_PALM_PX = 120
+
+    def _ignore_reason(self, frame, hand, g) -> str | None:
+        if g not in self.G.ACTIONS:
+            return None
+        if hand["top"] > self.MAX_HAND_TOP:
+            return "hand too low"
+        if g == "open_palm" and hand["size_px"] < self.MIN_PALM_PX:
+            return "palm too small"
+        return None
+
     def _on_frame(self, frame) -> bool:
         t0 = time.time()
         hands = self.hg.detect(frame)
         hand = max(hands, key=lambda h: h["size_px"]) if hands else None
         g = hand["gesture"] if hand else None
+        ignored = None
+        if hand:
+            hand["top"] = round(float(hand["landmarks"][:, 1].min()) / frame.shape[0], 2)
+            ignored = self._ignore_reason(frame, hand, g)
         if g and self.hold and g == self.hold["gesture"] and t0 - self.hold["last"] <= 0.5:
             self.hold["frames"] += 1
             self.hold["last"] = t0
             self.hold["max_size_px"] = max(self.hold["max_size_px"], hand["size_px"])
+            self.hold["top"] = min(self.hold["top"], hand["top"])
+            if ignored:
+                self.hold["ignored"] = ignored
         elif g or (self.hold and t0 - self.hold["last"] > 0.5):
             # a brief unreadable frame doesn't end a hold (same as HoldTracker)
             self._end_hold()
@@ -782,8 +850,9 @@ class GestureWatcher:
                 self.hold = {"gesture": g, "start": t0, "last": t0, "frames": 1, "max_size_px": hand["size_px"],
                              "conf": hand["conf"], "fingers": hand["fingers"], "fired": False,
                              "thumb_angle_from_up": hand.get("thumb_angle_from_up"),
-                             "hand_angle_from_up": hand.get("hand_angle_from_up")}
-        fired = self.tracker.update(g, t0)
+                             "hand_angle_from_up": hand.get("hand_angle_from_up"),
+                             "top": hand["top"], "ignored": ignored}
+        fired = self.tracker.update(None if ignored else g, t0)
         if fired:
             self._fire(fired, frame, hands, hand)
         self.frames += 1
@@ -797,7 +866,8 @@ class GestureWatcher:
                        "frames": h["frames"], "fired": h["fired"], "size_px": h["max_size_px"],
                        "conf": h["conf"], "fingers": h["fingers"],
                        "thumb_angle_from_up": h.get("thumb_angle_from_up"),
-                       "hand_angle_from_up": h.get("hand_angle_from_up")})
+                       "hand_angle_from_up": h.get("hand_angle_from_up"),
+                       "top": h.get("top"), **({"ignored": h["ignored"]} if h.get("ignored") else {})})
 
     def _fire(self, gesture: str, frame, hands, hand) -> None:
         action = self.G.ACTIONS[gesture]

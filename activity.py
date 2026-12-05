@@ -111,6 +111,7 @@ class Sampler:
         self.on_people = on_people  # on_people(frame, people_dets, face_label) when people are seen
         self.prev_small = None
         self.last_ts = time.time()
+        self.last_ok = time.time()  # last successful sample, for the server watchdog
         self.last: dict | None = None
         self.last_clear_tv = False   # tv_on from the last reading where nobody blocked the TV
         self.errors = 0
@@ -125,6 +126,7 @@ class Sampler:
                 s = self.sample(cfg)
                 self._write(s)
                 self.last = s
+                self.last_ok = time.time()
             except Exception as e:
                 self.errors += 1
                 print(f"ACTIVITY sample error: {e!r}", flush=True)
