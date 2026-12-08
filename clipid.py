@@ -30,6 +30,18 @@ PROMPTS = {
     "nobody": ["a photo of an empty room", "a photo of furniture"],
 }
 
+# Where someone is looking, for the mood readings: a face looking down (phone, desk) reads as sad
+# to expression models. Tested 2026-12-08 on 71 saved face photos: down >= 0.45 caught the clear
+# looking-down ones with about one false hit.
+GAZE_PROMPTS = {
+    "camera": ["a photo of a man looking straight at the camera",
+               "a face looking directly at the viewer, eyes open"],
+    "down": ["a photo of a man looking down", "a man looking down at his phone, eyes lowered",
+             "a man reading with his head bowed"],
+    "side": ["a photo of a man's face in profile", "a man looking to the side, away from the camera"],
+}
+GAZE_CACHE = MODEL_DIR / "gaze_embeds.json"
+
 
 class ClipID:
     def __init__(self) -> None:
@@ -38,12 +50,14 @@ class ClipID:
         self.vision = ort.InferenceSession(str(MODEL_DIR / "vision_model_quantized.onnx"), so,
                                            providers=["CPUExecutionProvider"])
         self.labels = list(PROMPTS)
-        self.text = self._text_embeds()
+        self.text = self._text_embeds(PROMPTS, CACHE)
+        self.gaze_labels = list(GAZE_PROMPTS)
+        self.gaze_text = self._text_embeds(GAZE_PROMPTS, GAZE_CACHE)
 
-    def _text_embeds(self) -> np.ndarray:
-        key = json.dumps(PROMPTS, sort_keys=True)
+    def _text_embeds(self, prompts: dict, cache: Path) -> np.ndarray:
+        key = json.dumps(prompts, sort_keys=True)
         try:
-            c = json.loads(CACHE.read_text())
+            c = json.loads(cache.read_text())
             if c["key"] == key:
                 return np.array(c["embeds"], np.float32)
         except (FileNotFoundError, ValueError, KeyError):
@@ -53,9 +67,9 @@ class ClipID:
                                     providers=["CPUExecutionProvider"])
         names = {i.name for i in sess.get_inputs()}
         out = []
-        for label in self.labels:
+        for label in prompts:
             vs = []
-            for p in PROMPTS[label]:
+            for p in prompts[label]:
                 ids = np.array([tok.encode(p).ids], np.int64)
                 feed = {"input_ids": ids}
                 if "attention_mask" in names:
@@ -65,7 +79,7 @@ class ClipID:
             m = np.mean(vs, axis=0)
             out.append(m / np.linalg.norm(m))
         emb = np.stack(out).astype(np.float32)
-        CACHE.write_text(json.dumps({"key": key, "embeds": emb.tolist()}))
+        cache.write_text(json.dumps({"key": key, "embeds": emb.tolist()}))
         return emb
 
     @staticmethod
@@ -77,6 +91,15 @@ class ClipID:
         rgb = cv2.cvtColor(cv2.resize(sq, (224, 224), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
         x = (rgb.astype(np.float32) / 255 - MEAN) / STD
         return x.transpose(2, 0, 1)[None]
+
+    def gaze(self, bgr: np.ndarray) -> dict:
+        """{'camera'|'down'|'side': probability} for a head-and-shoulders crop."""
+        v = self.vision.run(["image_embeds"], {"pixel_values": self._prep(bgr)})[0][0]
+        v = v / np.linalg.norm(v)
+        logits = 100.0 * (self.gaze_text @ v)
+        p = np.exp(logits - logits.max())
+        p /= p.sum()
+        return {k: round(float(x), 3) for k, x in zip(self.gaze_labels, p)}
 
     def score(self, bgr: np.ndarray) -> dict:
         """{label: probability} for a crop, plus 'ms'."""

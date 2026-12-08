@@ -613,7 +613,7 @@ class MoodWatcher:
             col = collect_moods(self.BURST_SECONDS, fps=5)
             for name, obs in col.flush(moodlog, "burst").items():
                 print(f"MOOD burst {name}: q={obs['quality']} "
-                      f"{M.mood_words(obs['valence'], obs['arousal'])}", flush=True)
+                      f"{obs['mood3'] if obs['usable'] else 'not used: ' + obs['why_not']}", flush=True)
         except Exception as e:
             print(f"MOOD burst error: {e!r}", flush=True)
         finally:
@@ -661,6 +661,7 @@ try:
     import clipid as CL
     _clip = CL.ClipID()
     CLIP_SHADOW_DIR.mkdir(exist_ok=True)
+    moodmodel.gaze = _clip.gaze  # mood readings skip faces looking down
 except Exception as e:  # never stop the sensors
     print(f"CLIP disabled: {e!r}", flush=True)
 
@@ -1101,8 +1102,10 @@ def _photo(path) -> Image | None:
     return Image(data=path.read_bytes(), format="jpeg") if path else None
 
 
-MOOD_NOTE = ("Estimates from facial expression only: rough hints, strongest when compared with the "
-             "person's own usual, not a diagnosis.")
+MOOD_NOTE = ("Estimates from facial expression only: rough hints, not a diagnosis. Only readings "
+             "where the face looks at the camera (not down or sideways) and both models agree count; "
+             "'moments' are the shares of positive / neutral / negative readings and 'mood' compares "
+             "valence / arousal with the person's own usual.")
 
 
 @mcp.tool(description="Check mood right now: watches the person in front of the camera for `seconds` "
@@ -1118,12 +1121,14 @@ async def mood_check(seconds: int = 8, include_photo: bool = True) -> list:
     if obs is None:
         raise ToolError("face too small - come closer to the camera")
     today = datetime.now().date()
-    now_c = M.combine([obs])
+    base = M.baseline(who, today)
+    now_c = M.combine([obs], base=base)
     out: list = [{
         "name": who,
-        "now": M._clean(now_c),
+        "now": M._clean(now_c) if now_c else
+               f"reading not usable ({obs['why_not']}) - look straight at the camera and try again",
         "compared_to_usual": M.compare_to_usual(who, today, now_c) if now_c else None,
-        "today_so_far": M._clean(M.combine(M.read_obs(today, who))),
+        "today_so_far": M._clean(M.combine(M.read_obs(today, who), base=base)),
         "note": MOOD_NOTE,
     }]
     if include_photo:
@@ -1133,9 +1138,10 @@ async def mood_check(seconds: int = 8, include_photo: bool = True) -> list:
 
 
 @mcp.tool(description="How someone seemed on a day (default today; also 'yesterday' or YYYY-MM-DD): "
-          "overall mood, an hour-by-hour timeline, and comparison with their usual (after 5 days of "
-          "readings). Readings are logged automatically whenever the camera recognises an enrolled "
-          "face and weighted by quality (close, frontal views count most). name defaults to the "
+          "overall mood (positive / neutral / negative moments, compared with their own usual), an "
+          "hour-by-hour timeline, and how many readings were left out and why (looking down, "
+          "turned away, unsure). Readings are logged automatically whenever the camera recognises "
+          "an enrolled face; only ones facing the camera count. name defaults to the "
           "person most seen. include_photo adds the day's best face photo (photos kept 14 days).")
 def mood_day(date: str | None = None, name: str | None = None, include_photo: bool = True) -> list:
     day = _parse_day(date)
@@ -1164,7 +1170,8 @@ def mood_at(time: str, date: str | None = None, name: str | None = None,
 
 
 @mcp.tool(description="Daily mood over the last `days` days (default 14, max 120), newest first: "
-          "mood word, valence (negative..positive), arousal (low-energy..animated), main expression.")
+          "mood compared with their usual, share of positive / neutral / negative moments, valence "
+          "(negative..positive), arousal (low-energy..animated).")
 def mood_trend(days: int = 14, name: str | None = None) -> dict:
     who = _who(name, datetime.now().date())
     return {"name": who, "days": M.trend(who, max(1, min(days, 120))), "note": MOOD_NOTE}
