@@ -38,8 +38,13 @@ DEFAULT_RULES = {
     "quiet_hours": [23, 7],              # no automatic starts from 23:00 to 07:00
     "manual_pause_cooldown_minutes": 30,  # after you pause by hand, nothing auto-starts for this long
     "fade_seconds": 12,
-    # calibrated by ear 2026-12-02 with the display at full volume (Spotify volume %)
-    "volume_levels": {"low": 35, "medium": 55, "high": 70},
+    # Google display's own volume (0-1, sent over Bluetooth as absolute volume): 0.6 shows as ~6/10,
+    # so Assistant replies, alarms and casts aren't stuck at max. Auto plays reset it to this.
+    "display_volume": 0.6,
+    # Spotify volume %. 2026-12-02 by ear at display 100%: 35/55/70; entry music at 55 was turned
+    # down to 30-40 by gesture most days. Rescaled 2026-12-08 for display 0.6 (estimate, not by ear):
+    # thumbs up at Spotify 100 raises the display, so check gesture logs for 'display' steps.
+    "volume_levels": {"low": 55, "medium": 75, "high": 95},
     "bluetooth_mac": "22:22:5F:04:D7:12",  # Office Display
     # each automatic start picks one of "playlists" at random (not the same as last time);
     # "uri"/"name" is only the fallback when a rule has no list
@@ -133,6 +138,21 @@ def read_log(limit: int = 30) -> list[dict]:
         except ValueError:
             pass
     return out
+
+
+def get_display_volume() -> float | None:
+    """The Bluetooth display's volume as PipeWire holds it (0-1), or None."""
+    out = subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True).stdout
+    try:
+        return float(out.split()[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def set_display_volume(v: float) -> None:
+    """Set the display's own volume (PipeWire sink -> Bluetooth absolute volume)."""
+    v = max(0.1, min(1.0, float(v)))
+    subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", f"{v:.2f}"], capture_output=True)
 
 
 def resolve_volume(v, rules: dict | None = None) -> int:
@@ -243,8 +263,8 @@ class MusicDirector:
                     raise S.SpotifyError("Bluetooth display not connected (is a phone using it?)")
             sink = "bluez_output." + mac.replace(":", "_") + ".1"
             subprocess.run(["wpctl", "set-default", sink], capture_output=True)
-            # the display's own volume stays at 100%; loudness is set with the Spotify volume
-            subprocess.run(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "1.0"], capture_output=True)
+            # the display's own volume goes back to its home level; loudness is set with the Spotify volume
+            set_display_volume(rules.get("display_volume", DEFAULT_RULES["display_volume"]))
         if not S.find_device():
             subprocess.run(["systemctl", "--user", "restart", "spotify-web"], capture_output=True)
             for _ in range(20):
@@ -389,6 +409,22 @@ class MusicDirector:
         if action in ("volume_up", "volume_down"):
             with self._volume_lock:  # held thumbs step once a second; keep steps in order
                 step = GESTURE_VOLUME_STEP if action == "volume_up" else -GESTURE_VOLUME_STEP
+                # past Spotify 100 the display's own volume takes over: up raises it in 0.1 steps
+                # once Spotify is at 100; down brings it back to its home level before lowering Spotify
+                home = float(load_rules().get("display_volume", DEFAULT_RULES["display_volume"]))
+                disp = get_display_volume()
+                if disp is not None:
+                    try:
+                        sp = WP.get_volume()
+                    except Exception:
+                        sp = self._gesture_volume
+                    if step > 0 and sp is not None and sp >= 100 and disp < 1.0:
+                        set_display_volume(round(disp + 0.1, 2))
+                        return done(action=action, display=round(min(1.0, disp + 0.1), 2), was_display=disp)
+                    if step < 0 and disp > home + 0.01:
+                        new_disp = max(home, round(disp - 0.1, 2))
+                        set_display_volume(new_disp)
+                        return done(action=action, display=new_disp, was_display=disp)
                 try:  # fast path: the Pi player's own volume slider (~10-40 ms)
                     cur = WP.get_volume()
                     new = max(10, min(100, cur + step))
