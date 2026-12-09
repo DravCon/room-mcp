@@ -44,7 +44,7 @@ DEFAULT_RULES = {
     # Spotify volume %. 2026-12-02 by ear at display 100%: 35/55/70; entry music at 55 was turned
     # down to 30-40 by gesture most days. Rescaled 2026-12-08 for display 0.6 (estimate, not by ear):
     # thumbs up at Spotify 100 raises the display, so check gesture logs for 'display' steps.
-    "volume_levels": {"low": 55, "medium": 75, "high": 95},
+    "volume_levels": {"low": 40, "medium": 60, "high": 80},
     "bluetooth_mac": "22:22:5F:04:D7:12",  # Office Display
     # each automatic start picks one of "playlists" at random (not the same as last time);
     # "uri"/"name" is only the fallback when a rule has no list
