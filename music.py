@@ -368,6 +368,15 @@ class MusicDirector:
         def done(**kw):
             return log_event("gesture", ms=round((time.time() - t0) * 1000), **kw)
 
+        if action in ("volume_up", "volume_down", "next"):
+            # nothing playing: don't change volume / skip (the next start would come in loud)
+            try:
+                playing = WP.state()["playing"]
+            except Exception:
+                playing = bool(self._status().get("playing"))
+            if not playing:
+                return done(action="skipped", wanted=action, why="not playing")
+
         if action == "pause_resume":
             try:
                 playing = WP.state()["playing"]
@@ -387,6 +396,9 @@ class MusicDirector:
                 self.empty_paused_at = 0.0
                 self.manual_pause_at = time.time()
                 return done(action="pause", via=via)
+            # every start of music begins with the display at its home level (the API path below
+            # does this in _ensure_output); a thumbs-up past Spotify 100 may have left it higher
+            set_display_volume(load_rules().get("display_volume", DEFAULT_RULES["display_volume"]))
             if via == "player":
                 try:
                     WP.click("playpause")

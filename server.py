@@ -814,8 +814,8 @@ class GestureWatcher:
                 self.frames, self.busy_ms, self.stats_at = 0, 0.0, time.time()
 
     # Hands resting at the desk / chest / cheek look like gestures (seen in a meeting 2026-12-04).
-    # Deliberate gestures are raised: the hand's top must be in the upper part of the frame, and an
-    # open palm must be big (close to the camera). The resting ones were all below or smaller.
+    # Deliberate gestures are raised: the hand's top must be in the upper part of the frame, and the
+    # hand must be big (close to the camera). The resting ones were all below or smaller.
     MAX_HAND_TOP = 0.55  # fraction of frame height (0 = top)
     MIN_PALM_PX = 120
 
@@ -824,8 +824,8 @@ class GestureWatcher:
             return None
         if hand["top"] > self.MAX_HAND_TOP:
             return "hand too low"
-        if g == "open_palm" and hand["size_px"] < self.MIN_PALM_PX:
-            return "palm too small"
+        if hand["size_px"] < self.MIN_PALM_PX:  # all acting gestures (a 68 px thumbs_down fired 2026-12-09)
+            return "hand too small"
         return None
 
     def _on_frame(self, frame) -> bool:
