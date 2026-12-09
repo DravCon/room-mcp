@@ -384,3 +384,158 @@ def summarize(segs: list[dict]) -> dict:
     for c in by_day.values():
         total.update(c)
     return {"hours_by_day": days, "hours_total": {k: round(v, 2) for k, v in total.most_common()}}
+
+
+# ---------------------------------------------------------------- sleep report
+
+# The bed is out of view, so "sleep" here is the room fully dark: lights off AND TV off.
+# A TV on in a dark room reads ~2-5 lux (under lux_dark) but its screen is far brighter than
+# the rest of the picture; tv_on misses some of those readings, so the glow test below adds them.
+SLEEP = {
+    "tv_glow_ratio": 2.0,     # screen mean / picture mean at or above this...
+    "tv_glow_mean": 20.0,     # ...with the screen this bright = TV on in the dark
+    "evening_hour": 18,       # a night runs 18:00 -> 12:00 next day
+    "morning_hour": 12,
+    "start_by_hours": (20, 4),  # the main sleep must start between 20:00 and 04:00
+    "merge_minutes": 20,      # light/TV on for up to this long in the night = a wake-up, same night
+    "both_sides_minutes": 30,  # ...if the room was dark this long before and after it
+    "min_hours": 1.0,         # shorter dark spells are not a night's sleep
+    "gap_minutes": 10,        # no readings for longer than this = missing data
+}
+
+
+def _tv_glow(s: dict) -> bool:
+    return bool(s.get("tv_on")) or ((s.get("tv_ratio") or 0) >= SLEEP["tv_glow_ratio"]
+                                    and (s.get("tv_mean") or 0) >= SLEEP["tv_glow_mean"])
+
+
+def _hm(ts: float) -> str:
+    return datetime.fromtimestamp(ts).strftime("%H:%M")
+
+
+def sleep_night(samples: list[dict], cfg: dict) -> dict:
+    """One night's readings (18:00 -> 12:00) -> lights off, TV in the dark, sleep, wake-ups, wake."""
+    step = cfg["sample_seconds"]
+    gap_s = SLEEP["gap_minutes"] * 60
+    black = [s.get("lux") is not None and s["lux"] < cfg["lux_dark"] and not _tv_glow(s) for s in samples]
+
+    # dark spells: runs of fully-dark readings; one stray reading doesn't break a run, a data gap doesn't either
+    runs, i = [], 0
+    while i < len(samples):
+        if not black[i]:
+            i += 1
+            continue
+        j, last = i, i
+        while j + 1 < len(samples):
+            if black[j + 1]:
+                last = j = j + 1
+            elif j + 2 < len(samples) and black[j + 2] and samples[j + 2]["_ts"] - samples[last]["_ts"] <= 3 * step + 5:
+                j += 2
+                last = j
+            else:
+                break
+        runs.append([i, last])
+        i = last + 1
+
+    def t(k):
+        return samples[k]["_ts"]
+
+    # wake-ups: a short time with the light or TV on, with 30+ min of dark on both sides, is the
+    # same night (a trip to the bathroom). TV moments around falling asleep / waking are not.
+    long_s = SLEEP["both_sides_minutes"] * 60
+    merged = []  # [first, last, [wake-ups]]
+    for r in runs:
+        if merged:
+            p = merged[-1]
+            if (t(r[0]) - t(p[1]) <= SLEEP["merge_minutes"] * 60 and t(p[1]) - t(p[0]) >= long_s
+                    and t(r[1]) - t(r[0]) >= long_s):
+                between = samples[p[1] + 1:r[0]]
+                lit = [x for x in between if (x.get("lux") or 0) >= cfg["lux_dark"] or _tv_glow(x)]
+                if lit:
+                    p[2].append((t(p[1]), t(r[0]), any(_tv_glow(x) for x in lit)))
+                p[1] = r[1]
+                continue
+        merged.append([r[0], r[1], []])
+
+    def ends_in_gap(m):
+        return m[1] + 1 >= len(samples) or t(m[1] + 1) - t(m[1]) > gap_s
+
+    a, b = SLEEP["start_by_hours"]
+    cands = [m for m in merged if _in_hours_span(t(m[0]), a, b)
+             and (t(m[1]) - t(m[0]) >= SLEEP["min_hours"] * 3600
+                  or (ends_in_gap(m) and t(m[1]) - t(m[0]) >= 15 * 60))]
+    if not cands:
+        night = [x for x in samples if _in_hours_span(x["_ts"], 22, 6)]
+        if len(night) < 8 * 3600 / step * 0.25:
+            return {"slept": None, "note": "no readings overnight (camera down)"}
+        return {"slept": None, "note": "no dark spell of 1 h+ starting 20:00-04:00"}
+    m = max(cands, key=lambda m: t(m[1]) - t(m[0]))
+    s0, s1 = t(m[0]), t(m[1])
+    wakes = m[2]
+
+    # lights off: the last reading with the room lit (not just the TV) before the dark
+    lights_off = None
+    for k in range(m[0] - 1, -1, -1):
+        if (samples[k].get("lux") or 0) >= cfg["lux_dark"]:
+            lights_off = samples[k + 1]["_ts"]
+            break
+    tv_dark = [s for s in samples if lights_off and lights_off <= s["_ts"] < s0 and _tv_glow(s)]
+
+    missing = sum(max(0, samples[k + 1]["_ts"] - samples[k]["_ts"] - step)
+                  for k in range(m[0], m[1]) if samples[k + 1]["_ts"] - samples[k]["_ts"] > gap_s)
+    after = samples[m[1] + 1] if m[1] + 1 < len(samples) else None
+    wake_known = after is not None and after["_ts"] - s1 <= gap_s
+    woke_by = None
+    if wake_known:
+        woke_by = "tv" if _tv_glow(after) and (after.get("lux") or 0) < cfg["lux_dark"] else "lights"
+    hours = (s1 - s0) / 3600
+    # the room dark again soon after waking (back to bed?)
+    later = [x for x in merged if x is not m and t(x[0]) > s1
+             and samples[x[0]]["_ts"] - s1 <= 90 * 60
+             and samples[x[1]]["_ts"] - samples[x[0]]["_ts"] >= 15 * 60]
+    return {
+        "lights_off": _hm(lights_off) if lights_off else None,
+        "tv_in_dark_minutes": round(len(tv_dark) * step / 60),
+        "sleep_start": _hm(s0),
+        "wake": _hm(s1) if wake_known else None,
+        "woke_by": woke_by,
+        "slept_hours": round(hours, 2),
+        "slept": ("at least " if not wake_known else "") + f"{int(hours)} h {round(hours % 1 * 60):02d}",
+        "wake_ups": [{"at": _hm(w[0]), "minutes": round((w[1] - w[0]) / 60), "tv": w[2]} for w in wakes],
+        "missing_data_minutes": round(missing / 60),
+        "dark_again_after_waking": [{"from": _hm(samples[x[0]]["_ts"]), "to": _hm(samples[x[1]]["_ts"]),
+                                     "minutes": round((samples[x[1]]["_ts"] - samples[x[0]]["_ts"]) / 60)}
+                                    for x in later],
+        **({"note": "readings stop during this sleep: wake time unknown"} if not wake_known else {}),
+    }
+
+
+def _in_hours_span(ts: float, a: int, b: int) -> bool:
+    h = datetime.fromtimestamp(ts).hour
+    return (h >= a or h < b) if a > b else (a <= h < b)
+
+
+def sleep_report(days: int = 7) -> dict:
+    cfg = load_config()
+    now = datetime.now().astimezone()
+    nights = []
+    for k in range(days, 0, -1):
+        d = now.date() - timedelta(days=k)
+        start = datetime.combine(d, datetime.min.time()).astimezone().replace(hour=SLEEP["evening_hour"])
+        end = start + timedelta(hours=24 - SLEEP["evening_hour"] + SLEEP["morning_hour"])
+        if start > now:
+            continue
+        night = sleep_night(read_samples(start, min(end, now)), cfg)
+        if end > now and night.get("slept") and not night.get("wake"):
+            night["note"] = "still dark: sleeping now?"
+        nights.append({"night_of": d.strftime("%a %d %b"), **night})
+    full = [n["slept_hours"] for n in nights
+            if n.get("slept_hours") and n.get("wake") and n.get("missing_data_minutes", 0) <= 15]
+    return {
+        "nights": nights,
+        "average_hours": round(sum(full) / len(full), 2) if full else None,
+        "nights_in_average": len(full),
+        "how": "Sleep = the room fully dark (lights off and TV off). TV on in the dark is not counted. "
+               "The bed is out of the camera's view, so this is time in the dark, not measured sleep: "
+               "real sleep is likely somewhat less. Nights with over 15 min of missing readings are left out of the average.",
+    }

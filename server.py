@@ -1227,6 +1227,14 @@ def activity_summary(days: int = 7) -> dict:
     return out
 
 
+@mcp.tool(description="Sleep per night for the last `days` nights (default 7, max 60): when the lights "
+          "went off, minutes the TV stayed on in the dark (not counted as sleep), sleep start (room fully "
+          "dark), wake (lights or TV back on), hours, wake-ups in the night, and the average. "
+          "From light/TV readings: the bed is out of view, so it is time in the dark, not measured sleep.")
+def sleep_report(days: int = 7) -> dict:
+    return A.sleep_report(max(1, min(days, 60)))
+
+
 @mcp.tool(description="What is happening in the room right now (current activity and since when), "
           "with the latest sensor reading (light level, TV on, people seen, at desk, motion).")
 def current_activity() -> dict:
