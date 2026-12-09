@@ -730,9 +730,9 @@ def _music_activity() -> dict | None:
             "since_ts": datetime.fromisoformat(segs[-1]["from"]).timestamp()}
 
 
-def _music_recent(n: int) -> list[dict]:
+def _music_recent(n: int, minutes: float = 5) -> list[dict]:
     now = datetime.now().astimezone()
-    return A.read_samples(now - timedelta(minutes=5), now)[-n:]
+    return A.read_samples(now - timedelta(minutes=minutes), now)[-n:]
 
 
 def _music_presence() -> float | None:

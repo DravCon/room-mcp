@@ -73,6 +73,16 @@ DEFAULT_RULES = {
                  {"uri": "spotify:playlist:0CFuMybe6s77w6QQrJjW7d", "name": "Chillhop Radio (jazz/lofi beats)"},
                  {"uri": "spotify:playlist:6IjDl5eRczFdgZkKYXhuHZ", "name": "Chillstep 2026"},
              ]},
+    # lights switched on in the morning (room dark for dark_minutes, now >= lights_on_lux for a
+    # minute, someone detected): soft music once a day. Runs in quiet hours: that's when you wake.
+    # Replayed on 2026-12-02..09 readings: fired at every wake-up (04:42-07:50), no false starts.
+    "morning": {"enabled": True, "hours": [4, 10], "lights_on_lux": 12, "dark_lux": 8,
+                "dark_minutes": 30, "volume": "low",
+                "uri": "spotify:playlist:1rEDzYV9Ie3DWjiqmw2eTT", "name": "Early Morning Hindustani Classical",
+                "playlists": [
+                    {"uri": "spotify:playlist:1rEDzYV9Ie3DWjiqmw2eTT", "name": "Early Morning Hindustani Classical"},
+                    {"uri": "spotify:playlist:4UqJRUnfGvvYgxlxtWpgH0", "name": "Morning Ragas Instrumental Calm"},
+                ]},
     "tv_on_pause": False,  # off 2026-12-04: TV detection misfires (sunlight, person in front)
     # pause when nobody has been detected (PIR motion or a person/face on camera) for a while;
     # if someone is back within resume_within_minutes of last being seen, the same music
@@ -275,10 +285,10 @@ class MusicDirector:
                 raise S.SpotifyError("Pi web player did not appear in Spotify")
             log_event("player_restarted")
 
-    def _blocked_reason(self, rules: dict) -> str | None:
+    def _blocked_reason(self, rules: dict, quiet_hours: bool = True) -> str | None:
         if not rules.get("enabled", True):
             return "automation disabled"
-        if _in_hours(datetime.now().hour, rules["quiet_hours"]):
+        if quiet_hours and _in_hours(datetime.now().hour, rules["quiet_hours"]):
             return "quiet hours"
         if rules.get("tv_on_pause") and any(s.get("tv_on") for s in self.recent_samples(2)):
             return "TV is on"
@@ -559,7 +569,9 @@ class MusicDirector:
             # folded into 'away'. Fresh presence wins over a stale 'away', otherwise
             # this pause and the "someone is back" resume below alternate every tick.
             fresh = seen and now - seen < er["after_minutes"] * 60
-            if activity in rules.get("stop_on", []) and not (activity == "away" and fresh):
+            # 'sleeping' also lags a few readings after the lights come on: don't stop morning music
+            lit = activity == "sleeping" and self._lights_on(rules)
+            if activity in rules.get("stop_on", []) and not (activity == "away" and fresh) and not lit:
                 self.pause(f"activity is {activity}")
                 if activity == "away":
                     self.empty_paused_at, self.empty_last_seen = now, seen or now
@@ -569,6 +581,9 @@ class MusicDirector:
             if seen and seen > self.empty_paused_at:
                 self._try_resume(rules, "someone is back in the room")
                 return
+
+        if self._morning(rules, st, now):
+            return
 
         desk = rules["desk"]
         if (desk.get("enabled") and activity == "at_desk" and not st.get("playing")
@@ -580,6 +595,52 @@ class MusicDirector:
             self.start(m["uri"], desk.get("volume", "low"),
                        f"at desk {round((now - act['since_ts']) / 60)} min", m.get("name"),
                        shuffle=True)
+
+    def _lights_on(self, rules: dict) -> bool:
+        last = self.recent_samples(1)
+        on = (rules.get("morning") or {}).get("lights_on_lux", DEFAULT_RULES["morning"]["lights_on_lux"])
+        return bool(last) and (last[-1].get("lux") or 0) >= on
+
+    def _morning(self, rules: dict, st: dict, now: float) -> bool:
+        """Lights just switched on in the morning: play the morning music, once a day.
+        Returns True when it acted (started or logged a skip)."""
+        mr = rules.get("morning") or {}
+        if not mr.get("enabled") or st.get("playing"):
+            return False
+        if not _in_hours(datetime.now().hour, mr.get("hours", [4, 10])):
+            return False
+        today = datetime.now().strftime("%Y-%m-%d")
+        if _read_state().get("morning_date") == today:
+            return False
+        dark_min = mr.get("dark_minutes", 30)
+        samples = self.recent_samples(dark_min * 2 + 10, dark_min + 5)
+        if len(samples) < 3:
+            return False
+        last2 = samples[-2:]
+        # lit for two readings in a row (a quick flick on and off doesn't count), and just now
+        if not all((s.get("lux") or 0) >= mr.get("lights_on_lux", 12) for s in last2):
+            return False
+        if now - last2[0]["_ts"] > 120:
+            return False
+        # ...after a dark night: 80% of the readings in the half hour before were dark
+        prior = [s for s in samples[:-2] if s["_ts"] >= now - dark_min * 60]
+        if len(prior) < dark_min:  # at least half of the readings (one every 30 s) are there
+            return False
+        if sum((s.get("lux") or 0) < mr.get("dark_lux", 8) for s in prior) / len(prior) < 0.8:
+            return False
+        # someone switched them on (daylight creeping in has nobody detected)
+        seen = self.last_presence()
+        if not seen or now - seen > 300:
+            return False
+        _write_state(morning_date=today)
+        reason = "lights on in the morning"
+        why = self._blocked_reason(rules, quiet_hours=False)
+        if why:
+            log_event("skip", reason=reason, why=why)
+            return True
+        m = pick_music("morning", mr)
+        self.start(m["uri"], mr.get("volume", "low"), reason, m.get("name"), shuffle=True)
+        return True
 
     def _finish_cut_fade(self) -> None:
         """A restart during a fade-in leaves the music nearly silent: finish it."""
